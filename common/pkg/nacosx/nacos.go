@@ -21,6 +21,16 @@ func GetConfigFromNacos(env string) (string, error) {
 
 	server, port, namespace, user, pass, group, dataId := ParseNacosDSN(dsn)
 
+	// The v1 client rejected both missing identifiers. The v2 client silently
+	// defaults an empty group to DEFAULT_GROUP; retain the fail-fast contract
+	// so a malformed PROD/PREV DSN cannot select a different configuration.
+	if dataId == "" {
+		log.Fatalf("拉取配置失败: 环境变量 %s 中缺少 dataId", env)
+	}
+	if group == "" {
+		log.Fatalf("拉取配置失败: 环境变量 %s 中缺少 group", env)
+	}
+
 	serverConfigs := []constant.ServerConfig{
 		{
 			IpAddr: server,

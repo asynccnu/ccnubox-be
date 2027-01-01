@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/asynccnu/ccnubox-be/be-grade/domain"
 	"github.com/asynccnu/ccnubox-be/be-grade/repository/model"
@@ -124,10 +125,27 @@ func (d *gradeDAO) SyncGrades(ctx context.Context, snapshot GradeSnapshot) (Grad
 		for _, alias := range aliases {
 			byAlias[alias.AliasValue] = alias.NotificationID
 		}
-		unmatchedLegacy := unconfirmedLegacyGrades(existing, grades, skipped, snapshot.Unscored, byAlias)
+		// 原始空键历史行仅允许回到已有的本地伪键语义，绝不据此确认通知身份。
+		var rekeys map[string]storedGrade
+		if snapshot.Complete {
+			rekeys = planEmptyLegacyRekeys(existing, grades, skipped, snapshot.Unscored, byClass, byAlias)
+			for key := range rekeys {
+				available, err := emptyLegacyRekeyTargetAvailable(tx, snapshot, key)
+				if err != nil {
+					return err
+				}
+				if !available {
+					delete(rekeys, key)
+				}
+			}
+		}
+		unmatchedLegacy := unconfirmedLegacyGrades(existing, grades, skipped, snapshot.Unscored, byAlias, len(rekeys) > 0)
 		seen := map[string]bool{}
 		for _, grade := range grades {
 			old, exists := byClass[grade.JxbId]
+			if !exists {
+				old, exists = rekeys[grade.JxbId]
+			}
 			aliasID, confirmed := byAlias[grade.JxbId]
 			if confirmed {
 				mapped, ok := byIdentity[aliasID]
@@ -248,7 +266,7 @@ func lockGradeSyncState(tx *gorm.DB, studentID string) (model.GradeSyncState, bo
 	return state, true, tx.Create(&state).Error
 }
 
-func unconfirmedLegacyGrades(existing []storedGrade, grades, skipped, unscored []model.Grade, aliases map[string]string) []model.Grade {
+func unconfirmedLegacyGrades(existing []storedGrade, grades, skipped, unscored []model.Grade, aliases map[string]string, emptyRekeyed bool) []model.Grade {
 	present := map[string]bool{}
 	matched := map[string]bool{}
 	// 冲突或暂未发布成绩的旧课仍在快照中，不能因单独跳过它而阻断其他新课。
@@ -266,7 +284,7 @@ func unconfirmedLegacyGrades(existing []storedGrade, grades, skipped, unscored [
 	}
 	var unmatched []model.Grade
 	for _, old := range existing {
-		if !isPseudoGradeID(old.Grade) || present[old.JxbId] {
+		if !isPseudoGradeID(old.Grade) || present[old.JxbId] || (old.JxbId == "" && emptyRekeyed) {
 			continue
 		}
 		if id := old.NotificationIdentity(); old.NotificationID != nil && old.ValidNotificationState() && (matched[id] || aliases[old.JxbId] == id) {
@@ -275,6 +293,106 @@ func unconfirmedLegacyGrades(existing []storedGrade, grades, skipped, unscored [
 		unmatched = append(unmatched, old.Grade)
 	}
 	return unmatched
+}
+
+// planEmptyLegacyRekeys 只修复真正存成空主键的历史行。同一学生最多有一条
+// 空键行；必须有唯一、未冲突的同名同学期伪键候选，且不存在真实课程竞争、
+// 已有伪键行或别名。只在完整快照下调用；此计划在同一学生同步事务内更新旧主键，
+// 沿用原明细和变更版本。它不建立真实教学班或通知身份。
+func planEmptyLegacyRekeys(existing []storedGrade, grades, skipped, unscored []model.Grade,
+	byClass map[string]storedGrade, aliases map[string]string) map[string]storedGrade {
+	old, ok := byClass[""]
+	if !ok || old.NotificationID != nil || !old.ValidNotificationState() {
+		return nil
+	}
+	key := old.LocalJxbID()
+	if key == "" || utf8.RuneCountInString(key) > 100 {
+		return nil
+	}
+	if _, occupied := byClass[key]; occupied {
+		return nil
+	}
+	if _, aliased := aliases[key]; aliased {
+		return nil
+	}
+	if _, aliased := aliases[""]; aliased {
+		return nil
+	}
+	var matched model.Grade
+	var found bool
+	for _, candidate := range grades {
+		if candidate.JxbId == key && isPseudoGradeID(candidate) &&
+			candidate.Kcmc == old.Kcmc && candidate.Xnm == old.Xnm && candidate.Xqm == old.Xqm &&
+			(old.KcId == "" || candidate.KcId == old.KcId) {
+			matched, found = candidate, true
+			break
+		}
+	}
+	if !found {
+		return nil
+	}
+	// Even if the historical KcId is missing, a recorded ID supplied by the
+	// exact pseudo-key candidate must not conflict with another row/candidate.
+	reference := old.Grade
+	if reference.KcId == "" {
+		reference.KcId = matched.KcId
+	}
+	for _, candidate := range grades {
+		if candidate.JxbId != key && competesForEmptyLegacy(reference, candidate) {
+			return nil
+		}
+	}
+	for _, other := range existing {
+		if other.JxbId != "" && competesForEmptyLegacy(reference, other.Grade) {
+			return nil
+		}
+	}
+	for _, batch := range [][]model.Grade{skipped, unscored} {
+		for _, candidate := range batch {
+			if competesForEmptyLegacy(reference, candidate) {
+				return nil
+			}
+		}
+	}
+	return map[string]storedGrade{key: old}
+}
+
+// Use database equality (collation, trailing spaces, etc.) rather than only
+// Go string equality before changing a primary key. The student's sync state
+// and existing rows are locked in the same transaction.
+func emptyLegacyRekeyTargetAvailable(tx *gorm.DB, snapshot GradeSnapshot, key string) (bool, error) {
+	var count int64
+	if err := tx.Model(&model.Grade{}).Where("student_id = ? AND jxb_id = ?", snapshot.StudentID, key).Count(&count).Error; err != nil {
+		return false, err
+	}
+	if count != 0 {
+		return false, nil
+	}
+	if err := tx.Model(&model.GradeIdentityAlias{}).
+		Where("student_id = ? AND source_system = ? AND alias_kind = ? AND alias_value IN ?", snapshot.StudentID, snapshot.SourceSystem, "jxb_id", []string{key, ""}).
+		Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count == 0, nil
+}
+
+// 同记录 ID 始终可能竞争，即使学期不同（沿用 couldMatchLegacyGrade）。
+// 否则明确不同学年/学期才能排除同名或未识别的竞争者。
+// 非法或未知学期不构成排除证据。此函数只用于收紧空键修复，不执行身份确认。
+func competesForEmptyLegacy(old, candidate model.Grade) bool {
+	oldID, candidateID := strings.TrimSpace(old.KcId), strings.TrimSpace(candidate.KcId)
+	if oldID != "" && oldID == candidateID {
+		return true
+	}
+	if candidate.Xnm > 0 && old.Xnm != candidate.Xnm {
+		return false
+	}
+	if candidate.Xqm >= 1 && candidate.Xqm <= 3 && old.Xqm != candidate.Xqm {
+		return false
+	}
+	candidateName := strings.TrimSpace(candidate.Kcmc)
+	// 无课程名和记录 ID 时也无法排除竞争，不根据不完整身份迁移。
+	return (candidateID == "" && candidateName == "") || strings.TrimSpace(old.Kcmc) == candidateName
 }
 
 func couldMatchLegacyGrade(grade model.Grade, legacy []model.Grade) bool {

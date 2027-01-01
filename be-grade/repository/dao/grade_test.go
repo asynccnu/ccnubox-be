@@ -1121,3 +1121,359 @@ func TestUnscoredObservationsAreReadOnlyAndStudentBound(t *testing.T) {
 	countRows(t, db, &model.Grade{}, 2)
 	countRows(t, db, &model.GradeNotificationOutbox{}, 1)
 }
+
+func TestTrueEmptyLegacyRekeyPreservesLocalState(t *testing.T) {
+	db, d := newGradeTestDAO(t)
+	old := model.Grade{StudentId: "legacy", Kcmc: "课程", KcId: "old-course", Xnm: 2020, Xqm: 1,
+		Cj: 80, ChangeVersion: 3, RegularGradePercent: "40%", RegularGrade: 90, FinalGradePercent: "60%", FinalGrade: 73}
+	// A genuinely empty historical database key, not an already normalized pseudo key.
+	if err := db.Create(&old).Error; err != nil {
+		t.Fatal(err)
+	}
+	var raw model.Grade
+	if err := db.First(&raw, "student_id = ? AND jxb_id = ''", old.StudentId).Error; err != nil {
+		t.Fatal(err)
+	}
+	fresh := model.Grade{StudentId: old.StudentId, JxbId: "new-class", KcId: "new-course", Kcmc: "新课", Xnm: 2020, Xqm: 1, Cj: 95}
+	candidate := old
+	candidate.RegularGradePercent, candidate.RegularGrade, candidate.FinalGradePercent, candidate.FinalGrade = "", 0, "", 0
+	for i, score := range []float32{85, 85, 88} {
+		candidate.Cj = score
+		// New course first: repair is planned for the whole snapshot, not order-dependent.
+		got := syncGrades(t, d, old.StudentId, fresh, candidate)
+		wantChanged, wantNotify, version := 0, 0, int64(4)
+		if i == 0 {
+			wantChanged, wantNotify = 2, 1
+		}
+		if i == 2 {
+			wantChanged, version = 1, 5
+		}
+		if len(got.Changed) != wantChanged || len(got.Notify) != wantNotify || len(got.Skipped) != 0 {
+			t.Fatal(got)
+		}
+		var stored model.Grade
+		if err := db.First(&stored, "student_id = ? AND jxb_id = ?", old.StudentId, old.LegacyJxbID()).Error; err != nil {
+			t.Fatal(err)
+		}
+		if stored.Cj != score || stored.NotificationID != nil || stored.ScoreVersion != 0 || stored.ChangeVersion != version ||
+			!gradeDetailsEqual(stored, old) {
+			t.Fatal("local identity repair changed details/notification semantics", stored)
+		}
+	}
+	countRows(t, db, &model.Grade{}, 2)
+	countRows(t, db, &model.GradeNotificationOutbox{}, 1)
+	countRows(t, db, &model.GradeIdentityAlias{}, 1)
+	countRows(t, db, &model.GradeSyncIssue{}, 0)
+	var empty int64
+	if err := db.Model(&model.Grade{}).Where("jxb_id = ''").Count(&empty).Error; err != nil || empty != 0 {
+		t.Fatal(empty, err)
+	}
+	// Normalized pseudo identity cannot be upgraded to a real teaching class automatically.
+	real := candidate
+	real.JxbId = "possible-old-real"
+	got := syncGrades(t, d, old.StudentId, real, fresh)
+	if len(got.Skipped) != 1 || len(got.Notify) != 0 || len(got.Changed) != 0 {
+		t.Fatal(got)
+	}
+	countRows(t, db, &model.Grade{}, 2)
+}
+
+func TestTrueEmptyLegacyAmbiguityDoesNotRekey(t *testing.T) {
+	for _, scenario := range []string{"occupied", "competing-real", "same-record-other-term", "conflicting-pseudo", "different-course-id", "missing-course-id", "unidentified-competitor", "unscored-competitor", "invalid-competitor", "existing-real", "active-identity", "alias", "oversized-key"} {
+		t.Run(scenario, func(t *testing.T) {
+			db, d := newGradeTestDAO(t)
+			old := model.Grade{StudentId: "legacy", Kcmc: "课程", KcId: "old-course", Xnm: 2020, Xqm: 1, Cj: 80, ChangeVersion: 3}
+			if scenario == "oversized-key" {
+				old.Kcmc = strings.Repeat("课", 101)
+			}
+			if scenario == "active-identity" {
+				id, err := model.NewNotificationID()
+				if err != nil {
+					t.Fatal(err)
+				}
+				old.NotificationID, old.ScoreVersion = &id, 2
+			}
+			if err := db.Create(&old).Error; err != nil {
+				t.Fatal(err)
+			}
+			candidate := old
+			candidate.Cj, candidate.NotificationID, candidate.ScoreVersion = 85, nil, 0
+			s := snapshot(old.StudentId, candidate)
+			wantRows := int64(1)
+			switch scenario {
+			case "occupied", "existing-real":
+				other := old
+				other.JxbId = old.LegacyJxbID()
+				if scenario == "existing-real" {
+					other.JxbId = "existing-real-class"
+				}
+				if err := db.Create(&other).Error; err != nil {
+					t.Fatal(err)
+				}
+				wantRows++
+			case "competing-real", "same-record-other-term":
+				other := candidate
+				other.JxbId = "possible-real"
+				if scenario == "same-record-other-term" {
+					other.Xnm++
+				}
+				s.Grades = append(s.Grades, other)
+			case "conflicting-pseudo":
+				other := candidate
+				other.Cj = 89
+				s.Grades = append(s.Grades, other)
+			case "different-course-id":
+				s.Grades[0].KcId = "different-id"
+			case "missing-course-id":
+				s.Grades[0].KcId = ""
+			case "unidentified-competitor":
+				s.Grades = append(s.Grades, model.Grade{StudentId: old.StudentId, JxbId: "unknown-class", Cj: 88})
+			case "unscored-competitor", "invalid-competitor":
+				other := candidate
+				other.JxbId = "possible-real"
+				if scenario == "unscored-competitor" {
+					s.Unscored = []model.Grade{other}
+				} else {
+					other.Xnm = 0
+					s.Invalid = []model.Grade{other}
+				}
+			case "alias":
+				id, err := model.NewNotificationID()
+				if err != nil {
+					t.Fatal(err)
+				}
+				other := model.Grade{StudentId: old.StudentId, JxbId: "confirmed-real", Kcmc: old.Kcmc, KcId: old.KcId, Xnm: old.Xnm, Xqm: old.Xqm, Cj: candidate.Cj, NotificationID: &id, ScoreVersion: 1}
+				if err := db.Create(&other).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Create(&model.GradeIdentityAlias{StudentID: old.StudentId, SourceSystem: s.SourceSystem, AliasKind: "jxb_id", AliasValue: old.LegacyJxbID(), NotificationID: id}).Error; err != nil {
+					t.Fatal(err)
+				}
+				// An explicit alias is pre-existing identity authority, not an empty-row repair;
+				// existing alias path may update the mapped row, but the raw row must remain.
+				wantRows++
+			}
+			got, err := d.SyncGrades(context.Background(), s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var retained model.Grade
+			if err := db.First(&retained, "student_id = ? AND jxb_id = ''", old.StudentId).Error; err != nil || !reflect.DeepEqual(retained, old) {
+				t.Fatal("ambiguous old row altered", retained, err)
+			}
+			countRows(t, db, &model.Grade{}, wantRows)
+			if scenario != "alias" {
+				if len(got.Notify) != 0 {
+					t.Fatal(got)
+				}
+				countRows(t, db, &model.GradeNotificationOutbox{}, 0)
+			}
+		})
+	}
+}
+
+func TestUnknownTermLegacyDoesNotInventIdentity(t *testing.T) {
+	for _, term := range []int64{0, 1} {
+		t.Run(fmt.Sprint(term), func(t *testing.T) {
+			db, d := newGradeTestDAO(t)
+			old := model.Grade{StudentId: "legacy", Kcmc: "旧课程", KcId: "old-record-id", Xnm: 0, Xqm: term, Cj: 80, ChangeVersion: 3}
+			if err := db.Create(&old).Error; err != nil {
+				t.Fatal(err)
+			}
+			known := model.Grade{StudentId: old.StudentId, JxbId: "known-real", Xnm: 2026, Xqm: 1, Cj: 80}
+			if err := db.Create(&known).Error; err != nil {
+				t.Fatal(err)
+			}
+			known.Cj = 90
+			// CJ0708ID is an upstream grade-record ID, not proof of an unrelated
+			// course after a reissue. Unknown year cannot be recovered from it.
+			fresh := model.Grade{StudentId: old.StudentId, JxbId: "new-class", KcId: "new-record-id", Kcmc: "新课", Xnm: 2026, Xqm: 1, Cj: 90}
+			possible := fresh
+			possible.JxbId, possible.Kcmc, possible.KcId = "", old.Kcmc, old.KcId
+			otherTerm := fresh
+			otherTerm.JxbId, otherTerm.Xqm = "other-term", 2
+			for i := range 2 {
+				got := syncGrades(t, d, old.StudentId, fresh, possible, known, otherTerm)
+				wantSkipped, wantChanged := 3, 1
+				if term == 1 {
+					wantSkipped, wantChanged = 2, 2
+				}
+				if i > 0 {
+					wantChanged = 0
+				}
+				if len(got.Skipped) != wantSkipped || len(got.Notify) != wantChanged || len(got.Changed) != wantChanged {
+					t.Fatal(got)
+				}
+			}
+			var retained model.Grade
+			if err := db.First(&retained, "student_id = ? AND jxb_id = ''", old.StudentId).Error; err != nil || !reflect.DeepEqual(retained, old) {
+				t.Fatal(retained, err)
+			}
+			wantRows := int64(2)
+			if term == 1 {
+				wantRows++
+			}
+			countRows(t, db, &model.Grade{}, wantRows)
+			countRows(t, db, &model.GradeNotificationOutbox{}, wantRows-1)
+			countRows(t, db, &model.GradeSyncIssue{}, 1)
+		})
+	}
+}
+
+func TestTrueEmptyLegacyRepairRequiresCompleteSnapshot(t *testing.T) {
+	db, d := newGradeTestDAO(t)
+	old := model.Grade{StudentId: "legacy", Kcmc: "课程", KcId: "record", Xnm: 2020, Xqm: 1, Cj: 80, ChangeVersion: 3}
+	if err := db.Create(&old).Error; err != nil {
+		t.Fatal(err)
+	}
+	candidate := old
+	candidate.Cj = 85
+	s := snapshot(old.StudentId, candidate)
+	s.Complete = false
+	got, err := d.SyncGrades(context.Background(), s)
+	if err != nil || len(got.Skipped) != 1 || len(got.Changed) != 0 || len(got.Notify) != 0 {
+		t.Fatal(got, err)
+	}
+	s.Complete = true
+	got, err = d.SyncGrades(context.Background(), s)
+	if err != nil || len(got.Skipped) != 0 || len(got.Changed) != 1 || len(got.Notify) != 0 {
+		t.Fatal(got, err)
+	}
+	var stored model.Grade
+	if err := db.First(&stored, "student_id = ? AND jxb_id = ?", old.StudentId, old.LegacyJxbID()).Error; err != nil || stored.Cj != 85 || stored.ChangeVersion != 4 || stored.NotificationID != nil {
+		t.Fatal(stored, err)
+	}
+	countRows(t, db, &model.Grade{}, 1)
+	countRows(t, db, &model.GradeNotificationOutbox{}, 0)
+}
+
+func TestEmptyLegacyRekeyNullScoreAndMissingRecordID(t *testing.T) {
+	for _, collision := range []bool{false, true} {
+		t.Run(fmt.Sprint(collision), func(t *testing.T) {
+			db, d := newGradeTestDAO(t)
+			old := model.Grade{StudentId: "legacy", Kcmc: "课程", Xnm: 2020, Xqm: 1, ChangeVersion: 3}
+			if err := db.Create(&old).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Model(&model.Grade{}).Where("student_id = ? AND jxb_id = ''", old.StudentId).UpdateColumn("cj", nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			candidate := old
+			candidate.KcId, candidate.Cj = "new-record", 0
+			s := snapshot(old.StudentId, candidate)
+			if collision {
+				other := model.Grade{StudentId: old.StudentId, JxbId: "competitor", Kcmc: "另一门课", KcId: candidate.KcId, Xnm: old.Xnm, Xqm: old.Xqm, Cj: 88}
+				s.Grades = append(s.Grades, other)
+			}
+			got, err := d.SyncGrades(context.Background(), s)
+			if err != nil || len(got.Notify) != 0 {
+				t.Fatal(got, err)
+			}
+			if collision {
+				if len(got.Skipped) != 2 || len(got.Changed) != 0 {
+					t.Fatal(got)
+				}
+				countRows(t, db, &model.Grade{}, 1)
+				return
+			}
+			if len(got.Changed) != 1 || len(got.Skipped) != 0 {
+				t.Fatal(got)
+			}
+			var stored storedGrade
+			if err := db.Model(&model.Grade{}).Select("*, cj IS NOT NULL AS has_total_score").First(&stored, "student_id = ? AND jxb_id = ?", old.StudentId, old.LegacyJxbID()).Error; err != nil || !stored.HasTotalScore ||
+				stored.Cj != 0 || stored.KcId != "new-record" || stored.ScoreVersion != 0 || stored.NotificationID != nil || stored.ChangeVersion != 4 {
+				t.Fatal(stored, err)
+			}
+			countRows(t, db, &model.Grade{}, 1)
+			countRows(t, db, &model.GradeNotificationOutbox{}, 0)
+		})
+	}
+}
+
+func TestEmptyLegacyRekeyChecksDestinationUsingDatabaseCollation(t *testing.T) {
+	// A SQLite column collation simulates an existing case-insensitive MySQL
+	// primary key; no dependence on a live or non-disposable MySQL server.
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "nocase.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := InitTables(db); err != nil {
+		t.Fatal(err)
+	}
+	var ddl string
+	if err := db.Raw("SELECT sql FROM sqlite_master WHERE type='table' AND name='grades'").Scan(&ddl).Error; err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Replace(ddl, "\x60jxb_id\x60 varchar(100)", "\x60jxb_id\x60 varchar(100) COLLATE NOCASE", 1)
+	if ddl == changed {
+		t.Fatal("unexpected test schema")
+	}
+	if err := db.Exec("DROP TABLE grades").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(changed).Error; err != nil {
+		t.Fatal(err)
+	}
+	d := NewGradeDAO(db)
+	old := model.Grade{StudentId: "legacy", Kcmc: "Math", Xnm: 2020, Xqm: 1, Cj: 80, ChangeVersion: 3}
+	// Different Go strings and names; SQL considers the destination occupied.
+	other := model.Grade{StudentId: old.StudentId, JxbId: "math20201", Kcmc: "math", Xnm: 2021, Xqm: 1, Cj: 90}
+	if err := db.Create(&[]model.Grade{old, other}).Error; err != nil {
+		t.Fatal(err)
+	}
+	candidate := old
+	candidate.Cj = 85
+	unrelated := model.Grade{StudentId: old.StudentId, JxbId: "other", Kcmc: "新课", Xnm: 2022, Xqm: 1, Cj: 95}
+	got := syncGrades(t, d, old.StudentId, candidate, unrelated)
+	if len(got.Skipped) != 1 || len(got.Notify) != 1 || got.Notify[0].JxbId != unrelated.JxbId {
+		t.Fatal(got)
+	}
+	var retained model.Grade
+	if err := db.First(&retained, "student_id = ? AND jxb_id = ''", old.StudentId).Error; err != nil || !reflect.DeepEqual(retained, old) {
+		t.Fatal(retained, err)
+	}
+	countRows(t, db, &model.Grade{}, 3)
+}
+
+func TestEmptyLegacyRekeyRollsBackWithNotificationFailure(t *testing.T) {
+	db, d := newGradeTestDAO(t)
+	old := model.Grade{StudentId: "legacy", Kcmc: "课程", KcId: "record", Xnm: 2020, Xqm: 1, Cj: 80, ChangeVersion: 3}
+	if err := db.Create(&old).Error; err != nil {
+		t.Fatal(err)
+	}
+	fail := true
+	if err := db.Callback().Create().Before("gorm:create").Register("test:empty-rekey-outbox", func(tx *gorm.DB) {
+		if fail && tx.Statement.Table == "grade_notification_outbox" {
+			tx.AddError(errors.New("fixture outbox failure"))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	candidate := old
+	candidate.Cj = 85
+	fresh := model.Grade{StudentId: old.StudentId, JxbId: "new-real", KcId: "new-record", Kcmc: "新课", Xnm: 2020, Xqm: 1, Cj: 90}
+	// Rekey runs first; a later outbox error must undo the primary-key change.
+	got, err := d.SyncGrades(context.Background(), snapshot(old.StudentId, candidate, fresh))
+	if err == nil || len(got.Changed) != 0 || len(got.Notify) != 0 {
+		t.Fatal(got, err)
+	}
+	var retained model.Grade
+	if err := db.First(&retained, "student_id = ? AND jxb_id = ''", old.StudentId).Error; err != nil || !reflect.DeepEqual(retained, old) {
+		t.Fatal(retained, err)
+	}
+	countRows(t, db, &model.Grade{}, 1)
+	countRows(t, db, &model.GradeNotificationOutbox{}, 0)
+	countRows(t, db, &model.GradeIdentityAlias{}, 0)
+	fail = false
+	got = syncGrades(t, d, old.StudentId, candidate, fresh)
+	if len(got.Changed) != 2 || len(got.Notify) != 1 || len(got.Skipped) != 0 {
+		t.Fatal(got)
+	}
+	countRows(t, db, &model.Grade{}, 2)
+	countRows(t, db, &model.GradeNotificationOutbox{}, 1)
+}

@@ -786,3 +786,54 @@ func TestNoPublishedNumericGradesReturnsEmptyResults(t *testing.T) {
 		t.Fatal("unavailable grades were stored as zero", count, err)
 	}
 }
+
+func TestRefreshRepairsTrueEmptyLegacyClassWithoutNotification(t *testing.T) {
+	const student = "2023212345"
+	db := newGradeServiceTestDB(t)
+	if err := dao.InitTables(db); err != nil {
+		t.Fatal(err)
+	}
+	old := model.Grade{StudentId: student, JxbId: "", KcId: "old-record", Kcmc: "旧课程", Xnm: 2020, Xqm: 1, Cj: 80, ChangeVersion: 3,
+		RegularGradePercent: "40%", RegularGrade: 90, FinalGradePercent: "60%", FinalGrade: 73}
+	if err := db.Create(&old).Error; err != nil {
+		t.Fatal(err)
+	}
+	details := &failingDetailProducer{}
+	d := dao.NewGradeDAO(db)
+	s := NewGradeService(d, zapx.NewZapLogger(zap.NewNop()), gradeCookieClient{}, nil,
+		gradeProxyClient{body: `{"code":0,"total":2,"data":[
+		{"xs0101id":"2023212345","jx0404id":"new-class","cj0708id":"new-record","kc_mc":"新课程","xqmc":"2020-2021-1","zcj":90},
+		{"xs0101id":"2023212345","jx0404id":"","cj0708id":"old-record","kc_mc":"旧课程","xqmc":"2020-2021-1","zcj":85}]}`}, details, nil)
+	for i := range 2 {
+		got, err := s.GetUpdateScore(context.Background(), student)
+		want := 0
+		if i == 0 {
+			want = 1
+		}
+		if err != nil || len(got) != want || (want == 1 && got[0].JxbId != "new-class") {
+			t.Fatal(got, err)
+		}
+	}
+	stored, err := d.FindGrades(context.Background(), student, 0, 0)
+	if err != nil || len(stored) != 2 {
+		t.Fatal(stored, err)
+	}
+	var found bool
+	for _, grade := range stored {
+		if grade.JxbId == old.LegacyJxbID() {
+			found = true
+			if grade.Cj != 85 || grade.NotificationID != nil || grade.ScoreVersion != 0 || grade.ChangeVersion != 4 ||
+				grade.RegularGradePercent != old.RegularGradePercent || grade.RegularGrade != old.RegularGrade ||
+				grade.FinalGradePercent != old.FinalGradePercent || grade.FinalGrade != old.FinalGrade {
+				t.Fatal(grade)
+			}
+		}
+	}
+	if !found || details.calls < 1 || len(details.last.Grades) != 1 || details.last.Grades[0].JxbId != "new-class" {
+		t.Fatal(found, details.calls, details.last)
+	}
+	var count int64
+	if err := db.Model(&model.GradeNotificationOutbox{}).Count(&count).Error; err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
+}

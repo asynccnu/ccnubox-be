@@ -199,19 +199,14 @@ func (s *pushService) PushPreparedMSGWithCID(ctx context.Context, pushData *doma
 	if prepared == nil || len(prepared.tokens) == 0 {
 		return nil
 	}
-	var expires *time.Time
-	if strings.EqualFold(pushData.Type, "library") && strings.EqualFold(strings.TrimSpace(pushData.ExtendFields["notification_type"]), "TEAM_INVITATION") {
-		if err := domain.ValidateLibraryTeamInvitation(*pushData); err != nil {
-			return jpush.ErrPushExpired
-		}
-		value, err := strconv.ParseInt(pushData.ExtendFields["expires_at"], 10, 64)
-		if err != nil {
-			return jpush.ErrPushExpired
-		}
-		at := time.Unix(value, 0)
-		expires = &at
+	if err := domain.ValidateLibraryTeamInvitation(*pushData); err != nil {
+		return jpush.ErrPushExpired
 	}
-	err := s.pushClient.Push(ctx, prepared.tokens, jpush.PushData{
+	expires, err := libraryPushDeadline(pushData.Type, pushData.ExtendFields)
+	if err != nil {
+		return err
+	}
+	err = s.pushClient.Push(ctx, prepared.tokens, jpush.PushData{
 		ExpiresAt:   expires,
 		ContentType: domain.NormalizeFeedType(pushData.Type),
 		Extras:      pushData.ExtendFields,
@@ -223,4 +218,30 @@ func (s *pushService) PushPreparedMSGWithCID(ctx context.Context, pushData *doma
 		return errorx.Errorf("service: jpush client call failed, sid: %s, tokens_count: %d, err: %w", pushData.StudentId, len(prepared.tokens), err)
 	}
 	return nil
+}
+
+// libraryPushDeadline shares the business deadline used by the durable worker
+// with the JPush request. Missing/invalid metadata must not grant infinite TTL.
+// Ordinary and factual notifications retain the provider's usual retention.
+func libraryPushDeadline(eventType string, fields map[string]string) (*time.Time, error) {
+	if !strings.EqualFold(eventType, "library") {
+		return nil, nil
+	}
+	var field string
+	switch strings.ToUpper(strings.TrimSpace(fields["notification_type"])) {
+	case "TEAM_INVITATION":
+		field = "expires_at"
+	case "START_30":
+		field = "start_at"
+	case "END_10", "AWAY_60", "AWAY_80":
+		field = "end_at"
+	default:
+		return nil, nil
+	}
+	value, err := strconv.ParseInt(fields[field], 10, 64)
+	if err != nil || value <= 0 {
+		return nil, jpush.ErrPushExpired
+	}
+	at := time.Unix(value, 0)
+	return &at, nil
 }

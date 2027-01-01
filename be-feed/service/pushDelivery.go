@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -278,22 +277,8 @@ func (s *pushDeliveryService) dispatchOne(ctx context.Context, delivery model.Fe
 // 时效性提醒以业务时间为截止点；缺失或非法时间不能当作永久有效。
 // 普通通知和事实类图书馆消息不受此限制。
 func libraryPushExpired(event *model.FeedEvent, now time.Time) bool {
-	if !strings.EqualFold(event.Type, "library") {
-		return false
-	}
-	var field string
-	switch strings.ToUpper(strings.TrimSpace(event.ExtendFields["notification_type"])) {
-	case "TEAM_INVITATION":
-		field = "expires_at"
-	case "START_30":
-		field = "start_at"
-	case "END_10", "AWAY_60", "AWAY_80":
-		field = "end_at"
-	default:
-		return false
-	}
-	expiresAt, err := strconv.ParseInt(event.ExtendFields[field], 10, 64)
-	return err != nil || expiresAt <= 0 || expiresAt <= now.Unix()
+	deadline, err := libraryPushDeadline(event.Type, event.ExtendFields)
+	return err != nil || (deadline != nil && !deadline.After(now))
 }
 
 func (s *pushDeliveryService) markExpired(ctx context.Context, id int64) error {

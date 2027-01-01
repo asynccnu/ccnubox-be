@@ -767,3 +767,50 @@ func TestEveryTypeRequiresLatestConfigBeforeSend(t *testing.T) {
 		}
 	}
 }
+
+func TestTimeSensitiveReminderPushCarriesBusinessDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name, eventType, notificationType, field string
+		value, other                             string
+		expired                                  bool
+		want                                     int64
+	}{
+		{"start", "library", "START_30", "start_at", "123", "456", false, 123},
+		{"end", "LiBrArY", " end_10 ", "end_at", "456", "123", false, 456},
+		{"away60", "library", "AWAY_60", "end_at", "456", "123", false, 456},
+		{"away80", "library", "AWAY_80", "end_at", "456", "123", false, 456},
+		{"missing", "library", "START_30", "start_at", "", "456", true, 0},
+		{"malformed", "library", "END_10", "end_at", "invalid", "123", true, 0},
+		{"negative", "library", "AWAY_60", "end_at", "-1", "123", true, 0},
+		{"ordinary", "grade", "START_30", "start_at", "123", "456", false, 0},
+		{"fact", "library", "TEAM_SUCCESS", "end_at", "456", "123", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &invitationPushClient{}
+			svc := &pushService{pushClient: client}
+			fields := map[string]string{"notification_type": tc.notificationType, "start_at": tc.other, "end_at": tc.other}
+			fields[tc.field] = tc.value
+			event := &domain.FeedEvent{Type: tc.eventType, ExtendFields: fields}
+			err := svc.PushPreparedMSGWithCID(context.Background(), event, &PreparedPush{tokens: []string{"device"}}, "cid")
+			if tc.expired {
+				if !errors.Is(err, jpush.ErrPushExpired) || client.data.Cid != "" {
+					t.Fatalf("malformed deadline must not send: err=%v data=%+v", err, client.data)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == 0 {
+				if client.data.ExpiresAt != nil {
+					t.Fatalf("ordinary notification inherited TTL: %+v", client.data)
+				}
+			} else if client.data.ExpiresAt == nil || client.data.ExpiresAt.Unix() != tc.want {
+				t.Fatalf("deadline=%v, want %d", client.data.ExpiresAt, tc.want)
+			}
+			if client.data.Cid != "cid" {
+				t.Fatal("did not preserve CID")
+			}
+		})
+	}
+}

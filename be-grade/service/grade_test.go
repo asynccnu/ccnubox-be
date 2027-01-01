@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -295,12 +297,144 @@ func (p *failingDetailProducer) SendMessage(_ context.Context, _ string, need do
 }
 func (*failingDetailProducer) Close() error { return nil }
 
+// Observe Done evaluation: DoChan has registered the caller before select
+// evaluates Done. This avoids timing sleeps when joining the running flight.
+type waitObservedContext struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (c *waitObservedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+type blockingGradeCookieClient struct {
+	userv1.UserServiceClient
+	calls   atomic.Int32
+	started chan context.Context
+	release chan struct{}
+}
+
+func (c *blockingGradeCookieClient) GetCookie(ctx context.Context, _ *userv1.GetCookieRequest, _ ...grpc.CallOption) (*userv1.GetCookieResponse, error) {
+	c.calls.Add(1)
+	c.started <- ctx
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-c.release:
+		return &userv1.GetCookieResponse{Cookie: "test-cookie"}, nil
+	}
+}
+
+func TestGradeSingleFlightCanceledLeaderDoesNotCancelWaiter(t *testing.T) {
+	const student = "2023212345"
+	c := &blockingGradeCookieClient{started: make(chan context.Context, 2), release: make(chan struct{})}
+	d := &gradeSyncDAO{final: []model.Grade{{StudentId: student, Kcmc: "fixture"}}}
+	s := &gradeService{gradeDAO: d, l: zapx.NewZapLogger(zap.NewNop()), userClient: c,
+		proxyClient: gradeProxyClient{body: `{"code":0,"total":1,"data":[{"xs0101id":"2023212345","jx0404id":"class","xqmc":"2020-2021-1","zcj":80}]}`}}
+	type traceKey struct{}
+	leader, cancel := context.WithCancel(context.WithValue(context.Background(), traceKey{}, "trace-fixture"))
+	defer cancel()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(c.release) }) }
+	defer release()
+	first := make(chan error, 1)
+	go func() { _, err := s.fetchGradesWithSingleFlight(leader, student); first <- err }()
+	var shared context.Context
+	select {
+	case shared = <-c.started:
+	case <-time.After(time.Second):
+		t.Fatal("fetch did not start")
+	}
+	if deadline, ok := shared.Deadline(); !ok || time.Until(deadline) > 30*time.Second {
+		t.Fatal("shared work is not bounded")
+	}
+	if shared.Value(traceKey{}) != "trace-fixture" {
+		t.Fatal("shared work lost request context values")
+	}
+	waitCtx := &waitObservedContext{Context: context.Background(), waiting: make(chan struct{})}
+	second := make(chan error, 1)
+	go func() {
+		result, err := s.fetchGradesWithSingleFlight(waitCtx, student)
+		if err == nil && len(result.final) != 1 {
+			err = errors.New("missing grade")
+		}
+		second <- err
+	}()
+	select {
+	case <-waitCtx.waiting:
+	case <-time.After(time.Second):
+		t.Fatal("waiter cannot observe its own context while coalesced")
+	}
+	cancel()
+	select {
+	case err := <-first:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("leader error=%v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled leader did not return promptly")
+	}
+	if shared.Err() != nil {
+		t.Fatalf("shared fetch canceled: %v", shared.Err())
+	}
+	release()
+	select {
+	case err := <-second:
+		if err != nil {
+			t.Fatalf("waiter error=%v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waiter blocked")
+	}
+	if c.calls.Load() != 1 || d.syncCalls != 1 {
+		t.Fatalf("cookie calls=%d sync=%d", c.calls.Load(), d.syncCalls)
+	}
+}
+
+type cacheErrorGradeDAO struct {
+	gradeSyncDAO
+	err error
+}
+
+func (d *cacheErrorGradeDAO) FindGrades(context.Context, string, int64, int64) ([]model.Grade, error) {
+	d.findCalls++
+	return nil, d.err
+}
+
+func TestGradeCacheReadErrorDoesNotFetchRemote(t *testing.T) {
+	for _, score := range []bool{false, true} {
+		t.Run(fmt.Sprint(score), func(t *testing.T) {
+			dbErr := errors.New("synthetic DB unavailable")
+			d := &cacheErrorGradeDAO{err: dbErr}
+			c := &blockingGradeCookieClient{started: make(chan context.Context, 2), release: make(chan struct{})}
+			close(c.release)
+			s := &gradeService{gradeDAO: d, l: zapx.NewZapLogger(zap.NewNop()), userClient: c,
+				proxyClient: gradeProxyClient{body: `{"code":0,"total":1,"data":[{"xs0101id":"2023212345","jx0404id":"class","xqmc":"2020-2021-1","zcj":80}]}`}}
+			var err error
+			if score {
+				_, err = s.GetGradeScore(context.Background(), "2023212345")
+			} else {
+				_, err = s.GetGradeByTerm(context.Background(), &domain.GetGradeByTermReq{StudentID: "2023212345"})
+			}
+			if !gradev1.IsGetGradeError(err) || !strings.Contains(fmt.Sprintf("%+v", err), dbErr.Error()) {
+				t.Fatalf("unexpected error %v", err)
+			}
+			if c.calls.Load() != 0 || d.syncCalls != 0 || d.findCalls != 1 {
+				t.Fatalf("DB error triggered fetch: cookies=%d sync=%d find=%d", c.calls.Load(), d.syncCalls, d.findCalls)
+			}
+		})
+	}
+}
+
 func TestGradeRefreshKeepsNotificationCandidatesSeparateFromQueries(t *testing.T) {
 	const student = "2023212345"
 	metadata := model.Grade{StudentId: student, JxbId: "metadata", Kcmc: "改名课程", Cj: 80, Xf: 2, Kcxzmc: "必修", ChangeVersion: 7}
 	notification := model.Grade{StudentId: student, JxbId: "old-term-new-score", Kcmc: "旧学期新成绩", Xnm: 2020, Xqm: 1, Cj: 90, Xf: 3, Kcxzmc: "必修", ChangeVersion: 1, RegularGradePercent: RegularGradePercentMSG}
 	unchanged := model.Grade{StudentId: student, JxbId: "unchanged", Kcmc: "未变课程", Cj: 70, Xf: 1, Kcxzmc: "必修", ChangeVersion: 2}
-	for _, name := range []string{"notification candidates", "metadata only", "full grades", "full credit scores"} {
+	for _, name := range []string{"notification candidates", "metadata only", "full grades", "full grades from empty cache", "full credit scores"} {
 		t.Run(name, func(t *testing.T) {
 			d := &gradeSyncDAO{
 				result: dao.GradeSyncResult{Changed: []model.Grade{metadata, notification}, Notify: []model.Grade{notification}},
@@ -323,8 +457,9 @@ func TestGradeRefreshKeepsNotificationCandidatesSeparateFromQueries(t *testing.T
 				if err != nil || len(grades) != 0 {
 					t.Fatalf("metadata returned as notification: %+v, %v", grades, err)
 				}
-			case "full grades":
-				grades, err := s.GetGradeByTerm(context.Background(), &domain.GetGradeByTermReq{StudentID: student, Refresh: true})
+			case "full grades", "full grades from empty cache":
+				d.cacheEmpty = name == "full grades from empty cache"
+				grades, err := s.GetGradeByTerm(context.Background(), &domain.GetGradeByTermReq{StudentID: student, Refresh: !d.cacheEmpty})
 				if err != nil || len(grades) != 3 {
 					t.Fatalf("GetGradeByTerm() = %+v, %v", grades, err)
 				}

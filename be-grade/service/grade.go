@@ -94,7 +94,10 @@ func (s *gradeService) GetGradeByTerm(ctx context.Context, req *domain.GetGradeB
 	} else {
 		// 优先查本地缓存
 		grades, err = s.gradeDAO.FindGrades(ctx, req.StudentID, 0, 0)
-		if err != nil || len(grades) == 0 {
+		if err != nil {
+			return nil, ErrGetGrade(errorx.Errorf("service: read cached grades failed, sid: %s, err: %w", req.StudentID, err))
+		}
+		if len(grades) == 0 {
 			// 本地无数据，从远程拉取
 			fetchdata, err = s.fetchGradesWithSingleFlight(ctx, req.StudentID)
 			if err != nil {
@@ -113,7 +116,10 @@ func (s *gradeService) GetGradeByTerm(ctx context.Context, req *domain.GetGradeB
 
 func (s *gradeService) GetGradeScore(ctx context.Context, studentId string) ([]domain.TypeOfGradeScore, error) {
 	grades, err := s.gradeDAO.FindGrades(ctx, studentId, 0, 0)
-	if err != nil || len(grades) == 0 {
+	if err != nil {
+		return nil, ErrGetGrade(errorx.Errorf("service: read cached grade score failed, sid: %s, err: %w", studentId, err))
+	}
+	if len(grades) == 0 {
 		fetchdata, err := s.fetchGradesWithSingleFlight(ctx, studentId)
 		if err != nil {
 			return nil, ErrGetGrade(errorx.Errorf("service: get grade score fetch failed, sid: %s, err: %w", studentId, err))
@@ -232,8 +238,13 @@ func classifyDetailError(err error) error {
 }
 
 func (s *gradeService) fetchGradesWithSingleFlight(ctx context.Context, studentId string) (FetchGrades, error) {
-	result, err, _ := s.sf.Do(studentId, func() (interface{}, error) {
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	if err := ctx.Err(); err != nil {
+		return FetchGrades{}, err
+	}
+	results := s.sf.DoChan(studentId, func() (interface{}, error) {
+		// Shared work is bounded independently of the first caller's deadline;
+		// any waiter can leave without canceling the other waiters' refresh.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 
 		system, err := tool.XKSystemForStudent(studentId)
@@ -307,18 +318,23 @@ func (s *gradeService) fetchGradesWithSingleFlight(ctx context.Context, studentI
 			}
 		}
 
+		s.markGradeRefresh(studentId, time.Now())
 		return FetchGrades{notify: syncResult.Notify, final: final}, nil
 	})
 
-	fetchGrades, ok := result.(FetchGrades)
-	if !ok && err == nil {
-		err = errorx.Errorf("service: fetch result type assertion failed")
+	select {
+	case <-ctx.Done():
+		return FetchGrades{}, ctx.Err()
+	case result := <-results:
+		if result.Err != nil {
+			return FetchGrades{}, result.Err
+		}
+		fetchGrades, ok := result.Val.(FetchGrades)
+		if !ok {
+			return FetchGrades{}, errorx.Errorf("service: fetch result type assertion failed")
+		}
+		return fetchGrades, nil
 	}
-	if err == nil {
-		s.markGradeRefresh(studentId, time.Now())
-	}
-
-	return fetchGrades, err
 }
 
 func (s *gradeService) refreshGradesInBackground(studentID string) {

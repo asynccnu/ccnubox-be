@@ -56,15 +56,29 @@ func generateTimestamp() string {
 	return strconv.FormatInt(time.Now().UnixNano()/1e6, 10)
 }
 
-func SendReqUpdateRank(ctx context.Context, cookie, xmnBegin, xmnEnd string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
-	data, err := Send(ctx, cookie, xmnBegin, xmnEnd, pc)
+// SendReqUpdateRank preserves the existing helper API with a bounded request.
+func SendReqUpdateRank(cookie, xmnBegin, xmnEnd string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), rankRefreshTimeout)
+	defer cancel()
+	return sendReqUpdateRank(ctx, cookie, xmnBegin, xmnEnd, pc)
+}
+
+func sendReqUpdateRank(ctx context.Context, cookie, xmnBegin, xmnEnd string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
+	data, err := send(ctx, cookie, xmnBegin, xmnEnd, pc)
 	if err != nil {
 		return nil, errorx.Errorf("crawler: update rank failed, xmnBegin: %s, xmnEnd: %s, err: %w", xmnBegin, xmnEnd, err)
 	}
 	return data, nil
 }
 
-func Send(ctx context.Context, cookie, ksxq, jsxq string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
+// Send preserves the existing helper API with a bounded request.
+func Send(cookie, ksxq, jsxq string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), rankRefreshTimeout)
+	defer cancel()
+	return send(ctx, cookie, ksxq, jsxq, pc)
+}
+
+func send(ctx context.Context, cookie, ksxq, jsxq string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
 	formData := url.Values{}
 	formData.Set("ksxq", ksxq) // 开始学期
 	formData.Set("jsxq", jsxq) // 结束学期

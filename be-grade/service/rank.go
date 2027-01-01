@@ -128,9 +128,9 @@ func (s *rankService) UpdateRank(ctx context.Context, studentId string, t *dao.P
 			return nil, errorx.New("service: invalid rank refresh result")
 		}
 		// Return an independent response to each waiter.
-		copy := *data
-		copy.Include = slices.Clone(data.Include)
-		return &copy, nil
+		response := *data
+		response.Include = slices.Clone(data.Include)
+		return &response, nil
 	}
 }
 
@@ -143,7 +143,7 @@ func (s *rankService) updateRank(ctx context.Context, studentId string, t *dao.P
 
 	begin, end := ChangeToFormTime(t)
 
-	data, err := SendReqUpdateRank(ctx, cookieResp.GetCookie(), begin, end, s.proxyClient)
+	data, err := sendReqUpdateRank(ctx, cookieResp.GetCookie(), begin, end, s.proxyClient)
 	if err != nil {
 		return nil, errorx.Errorf("service: fetch rank from school system failed, sid: %s, period: %s-%s, err: %w", studentId, begin, end, err)
 	}

@@ -60,8 +60,9 @@ func NewGradeDAO(db *gorm.DB) GradeDAO { return &gradeDAO{db: db} }
 const maxGradeTransactionAttempts = 5
 
 var (
-	ErrGradeVersionChanged = errors.New("grade changed while fetching details")
-	ErrGradeIdentity       = errors.New("grade identity requires verification")
+	ErrGradeVersionChanged      = errors.New("grade changed while fetching details")
+	ErrGradeIdentity            = errors.New("grade identity requires verification")
+	errEmptyLegacyRekeyConflict = errors.New("empty legacy rekey requires conservative retry")
 )
 
 func (d *gradeDAO) FindGrades(ctx context.Context, studentID string, xnm, xqm int64) ([]model.Grade, error) {
@@ -95,7 +96,20 @@ func (d *gradeDAO) SyncGrades(ctx context.Context, snapshot GradeSnapshot) (Grad
 		return GradeSyncResult{}, d.gradeSyncError(ctx, snapshot, err)
 	}
 	var result GradeSyncResult
-	err = d.gradeTransaction(ctx, func(tx *gorm.DB) error {
+	// A database collation can consider two *new* snapshot keys identical
+	// even if the Go map and pre-write occupancy check are different.
+	// If an attempted repair encounters a duplicate, roll back the whole
+	// transaction and retry with the repair disabled; never guess collation
+	// rules or let a best-effort historic repair break ordinary sync.
+	disableEmptyRekey := false
+	err = d.gradeTransaction(ctx, func(tx *gorm.DB) (attemptErr error) {
+		rekeyPlanned := false
+		defer func() {
+			if rekeyPlanned && isDuplicateGradeKey(attemptErr) {
+				disableEmptyRekey = true
+				attemptErr = errors.Join(errEmptyLegacyRekeyConflict, attemptErr)
+			}
+		}()
 		result = GradeSyncResult{Skipped: append([]model.Grade(nil), skipped...)}
 		result.Skipped = append(result.Skipped, snapshot.Invalid...)
 		state, created, err := lockGradeSyncState(tx, snapshot.StudentID)
@@ -127,7 +141,7 @@ func (d *gradeDAO) SyncGrades(ctx context.Context, snapshot GradeSnapshot) (Grad
 		}
 		// 原始空键历史行仅允许回到已有的本地伪键语义，绝不据此确认通知身份。
 		var rekeys map[string]storedGrade
-		if snapshot.Complete {
+		if snapshot.Complete && !disableEmptyRekey {
 			rekeys = planEmptyLegacyRekeys(existing, grades, skipped, snapshot.Unscored, byClass, byAlias)
 			for key := range rekeys {
 				available, err := emptyLegacyRekeyTargetAvailable(tx, snapshot, key)
@@ -139,7 +153,8 @@ func (d *gradeDAO) SyncGrades(ctx context.Context, snapshot GradeSnapshot) (Grad
 				}
 			}
 		}
-		unmatchedLegacy := unconfirmedLegacyGrades(existing, grades, skipped, snapshot.Unscored, byAlias, len(rekeys) > 0)
+		rekeyPlanned = len(rekeys) > 0
+		unmatchedLegacy := unconfirmedLegacyGrades(existing, grades, skipped, snapshot.Unscored, byAlias, rekeyPlanned)
 		seen := map[string]bool{}
 		for _, grade := range grades {
 			old, exists := byClass[grade.JxbId]
@@ -390,6 +405,10 @@ func competesForEmptyLegacy(old, candidate model.Grade) bool {
 	if candidate.Xqm >= 1 && candidate.Xqm <= 3 && old.Xqm != candidate.Xqm {
 		return false
 	}
+	// 如果没有明确不同学期，学期自身不完整也不能排除改名竞争者。
+	if candidate.Xnm <= 0 || candidate.Xqm < 1 || candidate.Xqm > 3 {
+		return true
+	}
 	candidateName := strings.TrimSpace(candidate.Kcmc)
 	// 无课程名和记录 ID 时也无法排除竞争，不根据不完整身份迁移。
 	return (candidateID == "" && candidateName == "") || strings.TrimSpace(old.Kcmc) == candidateName
@@ -542,7 +561,27 @@ func prepareGradeBatch(grades []model.Grade) ([]model.Grade, error) {
 	return result, nil
 }
 
+func isDuplicateGradeKey(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) {
+		return mysqlErr.Number == 1062
+	}
+	// SQLite is the disposable integration-test dialect. Its extended
+	// constraint code is exposed as this stable driver error text, without
+	// adding the cgo SQLite driver to the production DAO imports.
+	return strings.HasPrefix(strings.ToLower(err.Error()), "unique constraint failed:")
+}
+
 func isRetryableGradeTransactionError(err error) bool {
+	if errors.Is(err, errEmptyLegacyRekeyConflict) {
+		return true
+	}
 	var mysqlErr *mysql.MySQLError
 	if errors.As(err, &mysqlErr) {
 		switch mysqlErr.Number {

@@ -1179,7 +1179,7 @@ func TestTrueEmptyLegacyRekeyPreservesLocalState(t *testing.T) {
 }
 
 func TestTrueEmptyLegacyAmbiguityDoesNotRekey(t *testing.T) {
-	for _, scenario := range []string{"occupied", "competing-real", "same-record-other-term", "conflicting-pseudo", "different-course-id", "missing-course-id", "unidentified-competitor", "unscored-competitor", "invalid-competitor", "existing-real", "active-identity", "alias", "oversized-key"} {
+	for _, scenario := range []string{"occupied", "competing-real", "same-record-other-term", "conflicting-pseudo", "different-course-id", "missing-course-id", "unidentified-competitor", "unknown-term-competitor", "unscored-competitor", "invalid-competitor", "existing-real", "active-identity", "alias", "oversized-key"} {
 		t.Run(scenario, func(t *testing.T) {
 			db, d := newGradeTestDAO(t)
 			old := model.Grade{StudentId: "legacy", Kcmc: "课程", KcId: "old-course", Xnm: 2020, Xqm: 1, Cj: 80, ChangeVersion: 3}
@@ -1228,6 +1228,8 @@ func TestTrueEmptyLegacyAmbiguityDoesNotRekey(t *testing.T) {
 				s.Grades[0].KcId = ""
 			case "unidentified-competitor":
 				s.Grades = append(s.Grades, model.Grade{StudentId: old.StudentId, JxbId: "unknown-class", Cj: 88})
+			case "unknown-term-competitor":
+				s.Unscored = []model.Grade{{StudentId: old.StudentId, JxbId: "unknown-term", Kcmc: "改名课", KcId: "other-record"}}
 			case "unscored-competitor", "invalid-competitor":
 				other := candidate
 				other.JxbId = "possible-real"
@@ -1390,7 +1392,8 @@ func TestEmptyLegacyRekeyNullScoreAndMissingRecordID(t *testing.T) {
 	}
 }
 
-func TestEmptyLegacyRekeyChecksDestinationUsingDatabaseCollation(t *testing.T) {
+func newNoCaseGradeTestDAO(t *testing.T) (*gorm.DB, GradeDAO) {
+	t.Helper()
 	// A SQLite column collation simulates an existing case-insensitive MySQL
 	// primary key; no dependence on a live or non-disposable MySQL server.
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "nocase.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
@@ -1419,7 +1422,11 @@ func TestEmptyLegacyRekeyChecksDestinationUsingDatabaseCollation(t *testing.T) {
 	if err := db.Exec(changed).Error; err != nil {
 		t.Fatal(err)
 	}
-	d := NewGradeDAO(db)
+	return db, NewGradeDAO(db)
+}
+
+func TestEmptyLegacyRekeyChecksDestinationUsingDatabaseCollation(t *testing.T) {
+	db, d := newNoCaseGradeTestDAO(t)
 	old := model.Grade{StudentId: "legacy", Kcmc: "Math", Xnm: 2020, Xqm: 1, Cj: 80, ChangeVersion: 3}
 	// Different Go strings and names; SQL considers the destination occupied.
 	other := model.Grade{StudentId: old.StudentId, JxbId: "math20201", Kcmc: "math", Xnm: 2021, Xqm: 1, Cj: 90}
@@ -1476,4 +1483,46 @@ func TestEmptyLegacyRekeyRollsBackWithNotificationFailure(t *testing.T) {
 	}
 	countRows(t, db, &model.Grade{}, 2)
 	countRows(t, db, &model.GradeNotificationOutbox{}, 1)
+}
+
+func TestEmptyLegacyRekeyRetriesWithoutRepairOnSameSnapshotCollationCollision(t *testing.T) {
+	for _, pseudoFirst := range []bool{false, true} {
+		t.Run(fmt.Sprint(pseudoFirst), func(t *testing.T) {
+			db, d := newNoCaseGradeTestDAO(t)
+			old := model.Grade{StudentId: "legacy", Kcmc: "Math", Xnm: 2020, Xqm: 1, Cj: 80, ChangeVersion: 3}
+			if err := db.Create(&old).Error; err != nil {
+				t.Fatal(err)
+			}
+			candidate := old
+			candidate.Cj = 85
+			// Same SQL key as the proposed pseudo key, but not yet present in
+			// the DB. Under existing isolation logic its distinct term remains
+			// a valid new course when repair is conservatively disabled.
+			newGrade := model.Grade{StudentId: old.StudentId, JxbId: "math20201", Kcmc: "Different", Xnm: 2021, Xqm: 1, Cj: 90}
+			unrelated := model.Grade{StudentId: old.StudentId, JxbId: "other", Kcmc: "Other", Xnm: 2022, Xqm: 1, Cj: 95}
+			batch := []model.Grade{unrelated, newGrade, candidate}
+			if pseudoFirst {
+				batch = []model.Grade{unrelated, candidate, newGrade}
+			}
+			// Both an attempted primary-key update followed by a conflicting
+			// insert, and the reverse order, must roll back and retry normally.
+			for i := range 2 {
+				got := syncGrades(t, d, old.StudentId, batch...)
+				want := 2
+				if i > 0 {
+					want = 0
+				}
+				if len(got.Skipped) != 1 || len(got.Notify) != want || len(got.Changed) != want {
+					t.Fatal(got)
+				}
+			}
+			var retained model.Grade
+			if err := db.First(&retained, "student_id = ? AND jxb_id = ''", old.StudentId).Error; err != nil || !reflect.DeepEqual(retained, old) {
+				t.Fatal(retained, err)
+			}
+			countRows(t, db, &model.Grade{}, 3)
+			countRows(t, db, &model.GradeNotificationOutbox{}, 2)
+			countRows(t, db, &model.GradeIdentityAlias{}, 2)
+		})
+	}
 }

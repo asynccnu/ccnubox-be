@@ -2787,7 +2787,7 @@
         },
         "/library/delete_comment": {
             "get": {
-                "description": "通过评论 ID 删除评论",
+                "description": "通过评论 ID 删除本人评论",
                 "consumes": [
                     "application/json"
                 ],
@@ -2817,6 +2817,12 @@
                 "responses": {
                     "200": {
                         "description": "成功返回删除信息",
+                        "schema": {
+                            "$ref": "#/definitions/web.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "无权删除该评论或评论不存在",
                         "schema": {
                             "$ref": "#/definitions/web.Response"
                         }

@@ -21,7 +21,8 @@ service LibraryService {
     rpc CancelSmartSeatPlan (CancelSmartSeatPlanRequest) returns (CancelSmartSeatPlanResponse);
     rpc CreateComment (CreateCommentReq) returns (Resp);
     rpc GetComments (ID) returns (GetCommentResp);
-    rpc DeleteComment (ID) returns (Resp);
+    // 新 RPC 名确保新 BFF 不会在旧 Library 上静默绕过归属检查。
+    rpc DeleteOwnComment (DeleteCommentReq) returns (Resp);
 }
 
 // 获取座位信息
@@ -315,3 +316,9 @@ message NotifyTeamInvitationRequest {
 }
 
 message NotifyTeamInvitationResponse {}
+
+// 删除评论。操作人必须来自 BFF 已认证的用户身份，不接受客户端提交的学号。
+message DeleteCommentReq {
+    int64 id = 1;
+    string operator_student_id = 2;
+}

@@ -439,19 +439,31 @@ func (h *LibraryHandler) GetComments(ctx *gin.Context, req IDreq, uc ijwt.UserCl
 
 // DeleteComment 删除评论
 // @Summary 删除评论
-// @Description 通过评论 ID 删除评论
+// @Description 通过评论 ID 删除本人评论
 // @Tags library
 // @Accept json
 // @Produce json
 // @Param Authorization header string true "Bearer Token"
 // @Param id query int true "评论 ID"
 // @Success 200 {object} web.Response "成功返回删除信息"
+// @Failure 403 {object} web.Response "无权删除该评论或评论不存在"
 // @Failure 500 {object} web.Response "系统异常，删除失败"
 // @Router /library/delete_comment [get]
 func (h *LibraryHandler) DeleteComment(ctx *gin.Context, req IDreq, uc ijwt.UserClaims) (web.Response, error) {
-	msg, err := h.LibraryClient.DeleteComment(ctx, &libraryv1.ID{Id: int64(req.ID)})
+	msg, err := h.LibraryClient.DeleteOwnComment(ctx, &libraryv1.DeleteCommentReq{
+		Id: int64(req.ID), OperatorStudentId: uc.StudentId,
+	})
 	if err != nil {
-		return web.Response{}, errs.DELETE_COMMENT_ERROR(err)
+		switch status.Code(err) {
+		case codes.PermissionDenied:
+			return web.Response{}, errs.DELETE_COMMENT_FORBIDDEN_ERROR(err)
+		case codes.Unauthenticated:
+			return web.Response{}, errs.UNAUTHORIZED_ERROR(err)
+		case codes.InvalidArgument:
+			return web.Response{}, errs.BAD_ENTITY_ERROR(err)
+		default:
+			return web.Response{}, errs.DELETE_COMMENT_ERROR(err)
+		}
 	}
 
 	return web.Response{

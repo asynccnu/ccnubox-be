@@ -22,3 +22,11 @@ func TestInvitationRequestLogsAreRedacted(t *testing.T) {
 		t.Fatal("ordinary request logging changed")
 	}
 }
+
+func TestDeleteCommentOperatorLogIsRedacted(t *testing.T) {
+	req := &libraryv1.DeleteCommentReq{Id: 123456, OperatorStudentId: "operator-private"}
+	value := requestLogValue(req)
+	if !strings.HasPrefix(value, "[REDACTED:") || strings.Contains(value, "private") || strings.Contains(value, "123456") {
+		t.Fatalf("unsafe delete comment request log: %s", value)
+	}
+}

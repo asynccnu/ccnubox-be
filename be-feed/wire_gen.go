@@ -20,7 +20,7 @@ import (
 
 // Injectors from wire.go:
 
-func InitApp() *App {
+func InitApp() (*App, error) {
 	infraConf := conf.InitInfraConfig()
 	db := ioc.InitDB(infraConf)
 	feedEventDAO := dao.NewFeedEventDAO(db)
@@ -30,7 +30,10 @@ func InitApp() *App {
 	feedFailEventDAO := dao.NewFeedFailEventDAO(db)
 	client := ioc.InitKafka(infraConf)
 	metrics := ioc.InitMetrics()
-	producerProducer := producer.NewInstrumentedSaramaProducer(client, metrics)
+	producerProducer, err := producer.NewInstrumentedSaramaProducer(client, metrics)
+	if err != nil {
+		return nil, err
+	}
 	serverConf := conf.InitServerConf()
 	logger := ioc.InitLogger(serverConf)
 	feedEventService := service.NewFeedEventService(feedEventDAO, feedEventCache, feedUserConfigDAO, feedFailEventDAO, producerProducer, logger)
@@ -53,5 +56,5 @@ func InitApp() *App {
 	v2 := ioc.InitConsumers(feedEventConsumerHandler)
 	v3 := ioc.InitOTel(infraConf)
 	app := NewApp(server, metricsxServer, v, v2, v3, client, producerProducer)
-	return app
+	return app, nil
 }

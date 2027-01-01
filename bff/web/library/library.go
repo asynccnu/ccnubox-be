@@ -446,7 +446,9 @@ func (h *LibraryHandler) GetComments(ctx *gin.Context, req IDreq, uc ijwt.UserCl
 // @Param Authorization header string true "Bearer Token"
 // @Param id query int true "评论 ID"
 // @Success 200 {object} web.Response "成功返回删除信息"
+// @Failure 401 {object} web.Response "身份验证失败"
 // @Failure 403 {object} web.Response "无权删除该评论或评论不存在"
+// @Failure 422 {object} web.Response "请求参数错误"
 // @Failure 500 {object} web.Response "系统异常，删除失败"
 // @Router /library/delete_comment [get]
 func (h *LibraryHandler) DeleteComment(ctx *gin.Context, req IDreq, uc ijwt.UserClaims) (web.Response, error) {

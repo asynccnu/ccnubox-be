@@ -65,6 +65,8 @@ func TestDeleteCommentHTTPUsesAuthenticatedOperator(t *testing.T) {
 		{"owner", "owner", "/api/v1/library/delete_comment?id=7", nil, 200, 0},
 		{"non-owner cannot spoof query", "other", "/api/v1/library/delete_comment?id=7&operator_student_id=owner&username=owner&student_id=owner", status.Error(codes.PermissionDenied, "denied"), 403, errs.DELETE_COMMENT_FORBIDDEN_ERROR_CODE},
 		{"admin has no implicit override", "admin", "/api/v1/library/delete_comment?id=7&admin=true", status.Error(codes.PermissionDenied, "denied"), 403, errs.DELETE_COMMENT_FORBIDDEN_ERROR_CODE},
+		{"library rejects identity", "owner", "/api/v1/library/delete_comment?id=7", status.Error(codes.Unauthenticated, "missing identity"), 401, errs.UNAUTHORIZED_ERROR_CODE},
+		{"library rejects invalid id", "owner", "/api/v1/library/delete_comment?id=7", status.Error(codes.InvalidArgument, "invalid id"), 422, errs.BAD_ENTITY_ERROR_CODE},
 		{"old library fails closed", "owner", "/api/v1/library/delete_comment?id=7", status.Error(codes.Unimplemented, "old library"), 500, errs.DELETE_COMMENT_ERROR_CODE},
 		{"unauthenticated", "", "/api/v1/library/delete_comment?id=7", nil, 401, errs.UNAUTHORIZED_ERROR_CODE},
 	} {

@@ -1911,8 +1911,20 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/web.Response"
+        "401":
+          description: 身份验证失败
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/web.Response"
         "403":
           description: 无权删除该评论或评论不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/web.Response"
+        "422":
+          description: 请求参数错误
           content:
             application/json:
               schema:

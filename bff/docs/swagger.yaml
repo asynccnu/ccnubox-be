@@ -3273,8 +3273,16 @@ paths:
           description: 成功返回删除信息
           schema:
             $ref: '#/definitions/web.Response'
+        "401":
+          description: 身份验证失败
+          schema:
+            $ref: '#/definitions/web.Response'
         "403":
           description: 无权删除该评论或评论不存在
+          schema:
+            $ref: '#/definitions/web.Response'
+        "422":
+          description: 请求参数错误
           schema:
             $ref: '#/definitions/web.Response'
         "500":

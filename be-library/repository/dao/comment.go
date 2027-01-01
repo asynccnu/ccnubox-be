@@ -49,7 +49,7 @@ func (d *commentDAO) DeleteByIDAndOwner(ctx context.Context, id int64, owner str
 	// string collations when comparing opaque student IDs.
 	// Do not interpolate the student's ID in slow-query or error SQL logs.
 	// Database errors are still returned to the service for logging.
-	db := d.db.WithContext(ctx).Session(&gorm.Session{Logger: d.db.Logger.LogMode(logger.Silent)})
+	db := d.db.WithContext(ctx).Session(&gorm.Session{Logger: logger.Discard})
 	result := db.Where("id = ? AND HEX(username) = HEX(?)", id, owner).Delete(&Comment{})
 	if result.Error != nil {
 		return result.Error

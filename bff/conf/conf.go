@@ -41,7 +41,7 @@ type HttpConf struct {
 type JWTConf struct {
 	JwtKey     string `yaml:"jwtKey"`
 	RefreshKey string `yaml:"refreshKey"`
-	EncKey     string `yaml:"encKey"`
+	EncKey     string `yaml:"encKey"` // Deprecated: retained for compatibility with existing configuration; JWT issuance does not use it.
 }
 
 type OssConf struct {

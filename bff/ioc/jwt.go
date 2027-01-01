@@ -15,5 +15,5 @@ func InitJwtHandler(cmd redis.Cmdable, cfg *conf.ServerConf) ijwt.Handler {
 
 	// 返回一个新的 RedisJWTHandler 实例
 	// 传递 Redis 命令接口和配置中的 JwtKey 和 RefreshKey
-	return ijwt.NewRedisJWTHandler(cmd, cfg.JWT.JwtKey, cfg.JWT.RefreshKey, cfg.JWT.EncKey)
+	return ijwt.NewRedisJWTHandler(cmd, cfg.JWT.JwtKey, cfg.JWT.RefreshKey)
 }

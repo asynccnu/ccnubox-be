@@ -87,7 +87,7 @@ func (h *UserHandler) LoginByCCNU(ctx *gin.Context, req LoginByCCNUReq) (web.Res
 	// 预加载基础配置和数据
 	h.preLoader.PreLoad(context.Background(), req.StudentId)
 
-	err = h.SetLoginToken(ctx, req.StudentId, req.Password)
+	err = h.SetLoginToken(ctx, req.StudentId)
 	if err != nil {
 		return web.Response{}, errs.JWT_SYSTEM_ERROR(err)
 	}
@@ -161,7 +161,6 @@ func (h *UserHandler) RefreshToken(ctx *gin.Context) (web.Response, error) {
 	// 这里设置到相应头里了(非常神秘的模式),这里的jwt参数居然直接被耦合到服务里面去了
 	err = h.SetJWTToken(ctx, ijwt.ClaimParams{
 		StudentId: rc.StudentId,
-		Password:  rc.Password,
 		Ssid:      rc.Ssid,
 		UserAgent: rc.UserAgent,
 	})

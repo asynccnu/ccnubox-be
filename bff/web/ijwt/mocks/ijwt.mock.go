@@ -70,35 +70,6 @@ func (mr *MockHandlerMockRecorder) ClearToken(ctx any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClearToken", reflect.TypeOf((*MockHandler)(nil).ClearToken), ctx)
 }
 
-// DecryptPasswordFromClaims mocks base method.
-func (m *MockHandler) DecryptPasswordFromClaims(uc *ijwt.UserClaims) (string, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DecryptPasswordFromClaims", uc)
-	ret0, _ := ret[0].(string)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// DecryptPasswordFromClaims indicates an expected call of DecryptPasswordFromClaims.
-func (mr *MockHandlerMockRecorder) DecryptPasswordFromClaims(uc any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DecryptPasswordFromClaims", reflect.TypeOf((*MockHandler)(nil).DecryptPasswordFromClaims), uc)
-}
-
-// EncKey mocks base method.
-func (m *MockHandler) EncKey() []byte {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "EncKey")
-	ret0, _ := ret[0].([]byte)
-	return ret0
-}
-
-// EncKey indicates an expected call of EncKey.
-func (mr *MockHandlerMockRecorder) EncKey() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EncKey", reflect.TypeOf((*MockHandler)(nil).EncKey))
-}
-
 // ExtractToken mocks base method.
 func (m *MockHandler) ExtractToken(ctx *gin.Context) string {
 	m.ctrl.T.Helper()
@@ -156,15 +127,15 @@ func (mr *MockHandlerMockRecorder) SetJWTToken(ctx, cp any) *gomock.Call {
 }
 
 // SetLoginToken mocks base method.
-func (m *MockHandler) SetLoginToken(ctx *gin.Context, studentId, password string) error {
+func (m *MockHandler) SetLoginToken(ctx *gin.Context, studentId string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SetLoginToken", ctx, studentId, password)
+	ret := m.ctrl.Call(m, "SetLoginToken", ctx, studentId)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // SetLoginToken indicates an expected call of SetLoginToken.
-func (mr *MockHandlerMockRecorder) SetLoginToken(ctx, studentId, password any) *gomock.Call {
+func (mr *MockHandlerMockRecorder) SetLoginToken(ctx, studentId any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetLoginToken", reflect.TypeOf((*MockHandler)(nil).SetLoginToken), ctx, studentId, password)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetLoginToken", reflect.TypeOf((*MockHandler)(nil).SetLoginToken), ctx, studentId)
 }

@@ -71,6 +71,21 @@ ccnubox-be/
 
 运行时配置统一由 Nacos 管理：生产环境读取 PROD 组配置，测试环境读取 PREV 组配置；本地调试请参考各服务目录中的 README 和配置示例。镜像构建、环境部署与生产发布的完整流程见 [CI/CD 发布流程](#cicd-发布流程)。
 
+Nacos 配置客户端使用 Go SDK `v2.3.6`（服务注册与发现仍由 etcd 负责）。SDK v2 除现有的 Nacos HTTP 端口外，还需要访问 HTTP 端口 + 1000 的 gRPC 端口（默认 `9848`）。部署前请从 **测试和生产服务容器** 分别确认这两个端口可达；若使用端口映射，需保持该偏移关系。已有 `CCNUBOX_*_NACOS_DSN` 的 namespace、group、dataId、用户名、密码及本地配置回退契约不变。group 和 dataId 仍是必填项，不会因 SDK v2 的默认 group 行为而误读 `DEFAULT_GROUP`。
+
+可对隔离的、已启用密码认证的 Nacos 2.5.2/3.2.0 实例执行配置读写闭环测试（需要预先创建非 `public` 测试 namespace，并使用仅绑定回环地址的服务器）：
+
+```bash
+cd common
+NACOS_MIGRATION_ADDR=127.0.0.1:18848 \
+NACOS_MIGRATION_NAMESPACE=your-test-namespace \
+NACOS_MIGRATION_USERNAME=your-test-user \
+NACOS_MIGRATION_PASSWORD=your-test-password \
+go test -count=1 -run TestNacosConfigIntegration -v ./pkg/nacosx
+```
+
+测试会在指定 namespace 和 public 中生成唯一 dataId、验证认证读取、namespace/group 隔离、显式及省略 public namespace、YAML 解码、缺失配置本地回退以及无回退配置时的启动失败，并在退出时删除测试配置。未设置 `NACOS_MIGRATION_ADDR` 时自动跳过；不要连接生产 Nacos。
+
 ## CI/CD 发布流程
 
 代码从合并到上线分为两步：合并到 `main` 自动部署到测试环境，再通过推送 `promote-*` tag 将版本发布到生产环境。工作流定义在 `.github/workflows/` 下。

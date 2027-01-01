@@ -8,9 +8,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/nacos-group/nacos-sdk-go/clients"
-	"github.com/nacos-group/nacos-sdk-go/common/constant"
-	"github.com/nacos-group/nacos-sdk-go/vo"
+	"github.com/nacos-group/nacos-sdk-go/v2/clients"
+	"github.com/nacos-group/nacos-sdk-go/v2/common/constant"
+	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 )
 
 func GetConfigFromNacos(env string) (string, error) {
@@ -20,6 +20,16 @@ func GetConfigFromNacos(env string) (string, error) {
 	}
 
 	server, port, namespace, user, pass, group, dataId := ParseNacosDSN(dsn)
+
+	// The v1 client rejected both missing identifiers. The v2 client silently
+	// defaults an empty group to DEFAULT_GROUP; retain the fail-fast contract
+	// so a malformed PROD/PREV DSN cannot select a different configuration.
+	if dataId == "" {
+		log.Fatalf("拉取配置失败: 环境变量 %s 中缺少 dataId", env)
+	}
+	if group == "" {
+		log.Fatalf("拉取配置失败: 环境变量 %s 中缺少 group", env)
+	}
 
 	serverConfigs := []constant.ServerConfig{
 		{
@@ -39,13 +49,16 @@ func GetConfigFromNacos(env string) (string, error) {
 		LogDir:              "/tmp/nacos/log",
 	}
 
-	configClient, err := clients.CreateConfigClient(map[string]interface{}{
-		"serverConfigs": serverConfigs,
-		"clientConfig":  clientConfig,
+	configClient, err := clients.NewConfigClient(vo.NacosClientParam{
+		ServerConfigs: serverConfigs,
+		ClientConfig:  &clientConfig,
 	})
 	if err != nil {
 		log.Fatal("初始化失败:", err)
 	}
+
+	// This adapter reads one startup config and does not register listeners.
+	defer configClient.CloseClient()
 
 	content, err := configClient.GetConfig(vo.ConfigParam{
 		DataId: dataId,

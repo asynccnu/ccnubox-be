@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -55,15 +56,15 @@ func generateTimestamp() string {
 	return strconv.FormatInt(time.Now().UnixNano()/1e6, 10)
 }
 
-func SendReqUpdateRank(cookie, xmnBegin, xmnEnd string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
-	data, err := Send(cookie, xmnBegin, xmnEnd, pc)
+func SendReqUpdateRank(ctx context.Context, cookie, xmnBegin, xmnEnd string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
+	data, err := Send(ctx, cookie, xmnBegin, xmnEnd, pc)
 	if err != nil {
 		return nil, errorx.Errorf("crawler: update rank failed, xmnBegin: %s, xmnEnd: %s, err: %w", xmnBegin, xmnEnd, err)
 	}
 	return data, nil
 }
 
-func Send(cookie, ksxq, jsxq string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
+func Send(ctx context.Context, cookie, ksxq, jsxq string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
 	formData := url.Values{}
 	formData.Set("ksxq", ksxq) // 开始学期
 	formData.Set("jsxq", jsxq) // 结束学期
@@ -75,7 +76,7 @@ func Send(cookie, ksxq, jsxq string, pc proxy.Client) (*domain.GetRankByTermResp
 	formData.Set("queryModel.sortOrder", "asc")
 	formData.Set("time", "0")
 
-	req, err := http.NewRequest("POST", addr, strings.NewReader(formData.Encode()))
+	req, err := http.NewRequestWithContext(ctx, "POST", addr, strings.NewReader(formData.Encode()))
 	if err != nil {
 		return nil, errorx.Errorf("crawler: create http request failed, err: %w", err)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/asynccnu/ccnubox-be/be-grade/domain"
@@ -14,13 +15,15 @@ import (
 	"github.com/asynccnu/ccnubox-be/common/pkg/errorx"
 	"github.com/asynccnu/ccnubox-be/common/pkg/logger"
 	"github.com/asynccnu/ccnubox-be/common/tool"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
-	DefaultXnmBegin = 2005
-	DefaultXnmEnd   = 2100
-	DefaultXqmBegin = 1
-	DefaultXqmEnd   = 3
+	DefaultXnmBegin    = 2005
+	DefaultXnmEnd      = 2100
+	DefaultXqmBegin    = 1
+	DefaultXqmEnd      = 3
+	rankRefreshTimeout = 30 * time.Second
 )
 
 // TODO这部分逻辑可以准备删除,更换新的教务系统后此接口无用
@@ -38,6 +41,7 @@ type rankService struct {
 	rankDAO     dao.RankDAO
 	l           logger.Logger
 	proxyClient proxy.Client
+	sf          singleflight.Group
 }
 
 func NewRankService(rankDAO dao.RankDAO, l logger.Logger, userClient userv1.UserServiceClient, proxyClient proxy.Client) RankService {
@@ -84,15 +88,53 @@ func (s *rankService) LoadRank(ctx context.Context, req *domain.LoadRankReq) {
 	}
 
 	// 异步更新排名，由于无法给用户返回 error，需记录 Warn 级别日志
+	studentID := req.StudentId
 	go func() {
-		_, err := s.UpdateRank(context.Background(), req.StudentId, t)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rankRefreshTimeout)
+		defer cancel()
+		_, err := s.UpdateRank(ctx, studentID, t)
 		if err != nil {
-			s.l.Warn("service: async load rank failed", logger.String("sid", req.StudentId), logger.Error(err))
+			s.l.Warn("service: async load rank failed", logger.String("sid", studentID), logger.Error(err))
 		}
 	}()
 }
 
 func (s *rankService) UpdateRank(ctx context.Context, studentId string, t *dao.Period) (*domain.GetRankByTermResp, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if t == nil {
+		return nil, errorx.New("service: missing rank period")
+	}
+	period := *t
+	// A rank is specific to a student and all four period components.
+	key := fmt.Sprintf("%q:%d:%d:%d:%d", studentId, period.XnmBegin, period.XnmEnd, period.XqmBegin, period.XqmEnd)
+	results := s.sf.DoChan(key, func() (interface{}, error) {
+		// The shared operation can complete for other waiters even if the
+		// initiating request is canceled; it still has a fixed total deadline.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rankRefreshTimeout)
+		defer cancel()
+		return s.updateRank(ctx, studentId, &period)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case result := <-results:
+		if result.Err != nil {
+			return nil, result.Err
+		}
+		data, ok := result.Val.(*domain.GetRankByTermResp)
+		if !ok || data == nil {
+			return nil, errorx.New("service: invalid rank refresh result")
+		}
+		// Return an independent response to each waiter.
+		copy := *data
+		copy.Include = slices.Clone(data.Include)
+		return &copy, nil
+	}
+}
+
+func (s *rankService) updateRank(ctx context.Context, studentId string, t *dao.Period) (*domain.GetRankByTermResp, error) {
 	l := s.l.WithContext(ctx)
 	cookieResp, err := s.userClient.GetCookie(ctx, &userv1.GetCookieRequest{StudentId: studentId, Type: string(tool.XKUndergraduate)})
 	if err != nil {
@@ -101,7 +143,7 @@ func (s *rankService) UpdateRank(ctx context.Context, studentId string, t *dao.P
 
 	begin, end := ChangeToFormTime(t)
 
-	data, err := SendReqUpdateRank(cookieResp.GetCookie(), begin, end, s.proxyClient)
+	data, err := SendReqUpdateRank(ctx, cookieResp.GetCookie(), begin, end, s.proxyClient)
 	if err != nil {
 		return nil, errorx.Errorf("service: fetch rank from school system failed, sid: %s, period: %s-%s, err: %w", studentId, begin, end, err)
 	}

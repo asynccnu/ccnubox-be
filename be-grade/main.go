@@ -20,7 +20,10 @@ func init() {
 }
 
 func main() {
-	app := InitApp()
+	app, err := InitApp()
+	if err != nil {
+		log.Fatalf("initialize be-grade: %v", err)
+	}
 	app.Start()
 }
 

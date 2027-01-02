@@ -88,6 +88,9 @@ func (d *rankDAO) RankExist(ctx context.Context, studentId string, t *Period) bo
 }
 
 func (d *rankDAO) StoreRank(ctx context.Context, rank *model.Rank) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	t := &Period{
 		XqmBegin: rank.XqmBegin,
 		XqmEnd:   rank.XqmEnd,
@@ -95,17 +98,23 @@ func (d *rankDAO) StoreRank(ctx context.Context, rank *model.Rank) error {
 		XnmEnd:   rank.XnmEnd,
 	}
 
-	// 使用更健壮的 Save 或 Transaction 逻辑
-	if !d.RankExist(ctx, rank.StudentId, t) {
-		err := d.db.WithContext(ctx).Model(&model.Rank{}).Create(rank).Error
+	exists := d.RankExist(ctx, rank.StudentId, t)
+	// 查询期间取消时 RankExist 也会返回 false，避免误走新增分支。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// 单条写入跳过默认事务，避免 MySQL 的 Commit 不响应取消而阻塞同键刷新。
+	db := d.db.WithContext(ctx).Session(&gorm.Session{SkipDefaultTransaction: true}).Model(&model.Rank{})
+	if !exists {
+		err := db.Create(rank).Error
 		if err != nil {
 			return errorx.Errorf("dao: create rank record failed, sid: %s, err: %w", rank.StudentId, err)
 		}
 		return nil
 	}
 
-	err := d.db.WithContext(ctx).
-		Model(&model.Rank{}).
+	err := db.
 		Where("student_id = ? AND xnm_begin = ? AND xqm_begin = ? AND xnm_end = ? AND xqm_end = ?",
 			rank.StudentId, rank.XnmBegin, rank.XqmBegin, rank.XnmEnd, rank.XqmEnd).
 		Updates(map[string]interface{}{

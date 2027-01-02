@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -55,15 +56,29 @@ func generateTimestamp() string {
 	return strconv.FormatInt(time.Now().UnixNano()/1e6, 10)
 }
 
+// SendReqUpdateRank 保留原有导出签名，并给请求加上总超时上限。
 func SendReqUpdateRank(cookie, xmnBegin, xmnEnd string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
-	data, err := Send(cookie, xmnBegin, xmnEnd, pc)
+	ctx, cancel := context.WithTimeout(context.Background(), rankRefreshTimeout)
+	defer cancel()
+	return sendReqUpdateRank(ctx, cookie, xmnBegin, xmnEnd, pc)
+}
+
+func sendReqUpdateRank(ctx context.Context, cookie, xmnBegin, xmnEnd string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
+	data, err := send(ctx, cookie, xmnBegin, xmnEnd, pc)
 	if err != nil {
 		return nil, errorx.Errorf("crawler: update rank failed, xmnBegin: %s, xmnEnd: %s, err: %w", xmnBegin, xmnEnd, err)
 	}
 	return data, nil
 }
 
+// Send 保留原有导出签名，并给请求加上总超时上限。
 func Send(cookie, ksxq, jsxq string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), rankRefreshTimeout)
+	defer cancel()
+	return send(ctx, cookie, ksxq, jsxq, pc)
+}
+
+func send(ctx context.Context, cookie, ksxq, jsxq string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
 	formData := url.Values{}
 	formData.Set("ksxq", ksxq) // 开始学期
 	formData.Set("jsxq", jsxq) // 结束学期
@@ -75,7 +90,7 @@ func Send(cookie, ksxq, jsxq string, pc proxy.Client) (*domain.GetRankByTermResp
 	formData.Set("queryModel.sortOrder", "asc")
 	formData.Set("time", "0")
 
-	req, err := http.NewRequest("POST", addr, strings.NewReader(formData.Encode()))
+	req, err := http.NewRequestWithContext(ctx, "POST", addr, strings.NewReader(formData.Encode()))
 	if err != nil {
 		return nil, errorx.Errorf("crawler: create http request failed, err: %w", err)
 	}
@@ -99,7 +114,7 @@ func Send(cookie, ksxq, jsxq string, pc proxy.Client) (*domain.GetRankByTermResp
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 Edg/141.0.0.0")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 
-	resp, err := pc.NewProxyClient(proxy.WithProxyTransport()).Do(req)
+	resp, err := pc.NewProxyClient(proxy.WithProxyTransport(proxy.WithTLSHandshakeTimeout(10 * time.Second))).Do(req)
 	if err != nil {
 		return nil, errorx.Errorf("crawler: http post failed, err: %w", err)
 	}

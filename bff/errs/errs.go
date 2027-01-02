@@ -168,6 +168,8 @@ var (
 	CANCEL_SMART_SEAT_ERROR   = errorx.FormatErrorFunc(b_errorx.New(http.StatusInternalServerError, CANCEL_SMART_SEAT_ERROR_CODE, "取消智能选座失败!"))
 )
 
+var DELETE_COMMENT_FORBIDDEN_ERROR = errorx.FormatErrorFunc(b_errorx.New(http.StatusForbidden, DELETE_COMMENT_FORBIDDEN_ERROR_CODE, "无权删除该评论或评论不存在"))
+
 // --- Swag ---
 var (
 	OPEN_SWAG_ERROR = errorx.FormatErrorFunc(b_errorx.New(http.StatusInternalServerError, OPEN_SWAG_ERROR_CODE, "打开swagger失败"))

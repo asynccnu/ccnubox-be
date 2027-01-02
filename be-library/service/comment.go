@@ -2,18 +2,22 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 
 	"github.com/asynccnu/ccnubox-be/be-library/repository/dao"
 	v1 "github.com/asynccnu/ccnubox-be/common/api/gen/proto/library/v1"
 	"github.com/asynccnu/ccnubox-be/common/pkg/errorx"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"gorm.io/gorm"
 )
 
 type CommentService interface {
 	CreateComment(ctx context.Context, req *v1.CreateCommentReq) (*v1.Resp, error)
 	GetComments(ctx context.Context, req *v1.ID) (*v1.GetCommentResp, error)
-	DeleteComment(ctx context.Context, req *v1.ID) (*v1.Resp, error)
+	DeleteComment(ctx context.Context, req *v1.DeleteCommentReq) (*v1.Resp, error)
 }
 
 type commentService struct {
@@ -68,11 +72,20 @@ func (s *commentService) GetComments(ctx context.Context, req *v1.ID) (*v1.GetCo
 	return &v1.GetCommentResp{Comment: result}, nil
 }
 
-func (s *commentService) DeleteComment(ctx context.Context, req *v1.ID) (*v1.Resp, error) {
+func (s *commentService) DeleteComment(ctx context.Context, req *v1.DeleteCommentReq) (*v1.Resp, error) {
 	if req == nil || req.Id <= 0 {
-		return nil, errorx.New("comment id must be positive")
+		return nil, status.Error(codes.InvalidArgument, "comment id must be positive")
 	}
-	if err := s.dao.DeleteByID(ctx, req.Id); err != nil {
+	owner := req.GetOperatorStudentId()
+	if owner == "" || owner != strings.TrimSpace(owner) {
+		return nil, status.Error(codes.Unauthenticated, "comment operator identity is required")
+	}
+	// Username historically stores the authenticated student ID supplied by the BFF.
+	if err := s.dao.DeleteByIDAndOwner(ctx, req.Id, owner); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// Do not distinguish another user's comment from a non-existent one.
+			return nil, status.Error(codes.PermissionDenied, "comment cannot be deleted by this operator")
+		}
 		return nil, errorx.Errorf("delete comment: %w", err)
 	}
 	return &v1.Resp{Message: "success"}, nil

@@ -91,6 +91,8 @@ func HealthMiddleware(hs *health.Server) middleware.Middleware {
 // 邀请请求含收件人列表，成功和失败均不能将其写入通用 RPC 日志。
 func requestLogValue(req any) string {
 	switch value := req.(type) {
+	case *libraryv1.DeleteCommentReq:
+		return "[REDACTED: delete comment]"
 	case *libraryv1.NotifyTeamInvitationRequest:
 		return "[REDACTED: team invitation]"
 	case *feedv1.PublicFeedEventReq:

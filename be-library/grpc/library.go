@@ -86,7 +86,7 @@ func (l *LibraryServiceServer) GetComments(ctx context.Context, req *v1.ID) (*v1
 	return l.comment.GetComments(ctx, req)
 }
 
-func (l *LibraryServiceServer) DeleteComment(ctx context.Context, req *v1.ID) (*v1.Resp, error) {
+func (l *LibraryServiceServer) DeleteOwnComment(ctx context.Context, req *v1.DeleteCommentReq) (*v1.Resp, error) {
 	return l.comment.DeleteComment(ctx, req)
 }
 

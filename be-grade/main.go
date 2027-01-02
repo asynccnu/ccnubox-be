@@ -34,6 +34,7 @@ type App struct {
 	metrics       *metricsx.Server
 	consumers     []saramax.Consumer
 	notifications *service.NotificationPublisher
+	details       *service.DetailDispatcher
 	shutdown      func(ctx context.Context) error
 }
 
@@ -45,9 +46,11 @@ func NewApp(
 	kafkaClient sarama.Client,
 	producer producer.Producer,
 	notifications *service.NotificationPublisher,
+	details *service.DetailDispatcher,
 ) App {
 	return App{
 		notifications: notifications,
+		details:       details,
 		kafkaClient:   kafkaClient,
 		producer:      producer,
 		server:        server,
@@ -58,14 +61,21 @@ func NewApp(
 }
 
 func (app *App) Start() {
-	notifyCtx, notifyCancel := context.WithCancel(context.Background())
+	backgroundCtx, cancelBackground := context.WithCancel(context.Background())
+	detailDone := app.details.Start(backgroundCtx)
 	notifyDone := make(chan struct{})
 	go func() {
 		defer close(notifyDone)
-		app.notifications.Run(notifyCtx)
+		app.notifications.Run(backgroundCtx)
 	}()
 	defer func() {
-		notifyCancel()
+		cancelBackground()
+		// Sarama 同步发送无法被取消，不能让在途详情阻塞后续资源清理。
+		select {
+		case <-detailDone:
+		case <-time.After(3 * time.Second):
+			log.Printf("停止成绩详情派发超时，继续关闭 Kafka 资源")
+		}
 		<-notifyDone
 
 		// 消费者可能正卡在一批消息上（单批最多上百条且要逐条处理），

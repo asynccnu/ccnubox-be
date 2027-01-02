@@ -34,8 +34,7 @@ func NewSaramaProducer(kafkaClient sarama.Client, l logger.Logger) (Producer, er
 		return nil, fmt.Errorf("create Kafka sync producer: %w", err)
 	}
 
-	// 令牌桶：稳态 50 次/秒、突发 100 次。详情事件在用户刷新的 30 秒超时内发送，
-	// 突发额度保证正常刷新不会因为限速拿不到令牌。
+	// 令牌桶：稳态 50 次/秒、突发 100 次。详情派发协程独立限制等待令牌的时间。
 	// logger 用于输出进入/退出冷却的关键字日志（KAFKA_SEND_FAILED），不能传 nil。
 	return &saramaProducer{producer: producer, sendGuard: saramax.NewSendGuard(50, 100, l)}, nil
 }

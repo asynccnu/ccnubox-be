@@ -35,7 +35,8 @@ func InitApp() (App, error) {
 	if err != nil {
 		return App{}, err
 	}
-	gradeService := service.NewGradeService(gradeDAO, logger, userServiceClient, classerClient, client2, producerProducer, serverConf)
+	detailDispatcher := service.NewDetailDispatcher(producerProducer, logger)
+	gradeService := service.NewGradeService(gradeDAO, logger, userServiceClient, classerClient, client2, detailDispatcher, serverConf)
 	rankDAO := dao.NewRankDAO(db)
 	rankService := service.NewRankService(rankDAO, logger, userServiceClient, client2)
 	gradeServiceServer := grpc.NewGradeGrpcService(gradeService, rankService)
@@ -47,6 +48,6 @@ func InitApp() (App, error) {
 	notificationDAO := dao.NewNotificationDAO(db)
 	feedServiceClient := ioc.InitFeedClient(client, infraConf)
 	notificationPublisher := service.NewNotificationPublisher(notificationDAO, feedServiceClient, logger, serverConf)
-	app := NewApp(server, metricsxServer, v, v2, saramaClient, producerProducer, notificationPublisher)
+	app := NewApp(server, metricsxServer, v, v2, saramaClient, producerProducer, notificationPublisher, detailDispatcher)
 	return app, nil
 }

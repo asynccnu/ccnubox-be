@@ -14,7 +14,7 @@ import (
 	"github.com/google/wire"
 )
 
-func InitApp() App {
+func InitApp() (App, error) {
 	wire.Build(
 		conf.InitInfraConfig,
 		conf.InitServerConf,
@@ -44,5 +44,5 @@ func InitApp() App {
 		ioc.InitConsumers,
 		NewApp,
 	)
-	return App{}
+	return App{}, nil
 }

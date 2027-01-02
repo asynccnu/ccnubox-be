@@ -18,7 +18,7 @@ import (
 
 // Injectors from wire.go:
 
-func InitApp() App {
+func InitApp() (App, error) {
 	infraConf := conf.InitInfraConfig()
 	db := ioc.InitDB(infraConf)
 	gradeDAO := dao.NewGradeDAO(db)
@@ -31,7 +31,10 @@ func InitApp() App {
 	client2 := ioc.InitHttpProxyClient(proxyClient, infraConf, logger)
 	saramaClient := ioc.InitKafka(infraConf)
 	metrics := ioc.InitMetrics()
-	producerProducer := producer.NewInstrumentedSaramaProducer(saramaClient, logger, metrics)
+	producerProducer, err := producer.NewInstrumentedSaramaProducer(saramaClient, logger, metrics)
+	if err != nil {
+		return App{}, err
+	}
 	detailDispatcher := service.NewDetailDispatcher(producerProducer, logger)
 	gradeService := service.NewGradeService(gradeDAO, logger, userServiceClient, classerClient, client2, detailDispatcher, serverConf)
 	rankDAO := dao.NewRankDAO(db)
@@ -46,5 +49,5 @@ func InitApp() App {
 	feedServiceClient := ioc.InitFeedClient(client, infraConf)
 	notificationPublisher := service.NewNotificationPublisher(notificationDAO, feedServiceClient, logger, serverConf)
 	app := NewApp(server, metricsxServer, v, v2, saramaClient, producerProducer, notificationPublisher, detailDispatcher)
-	return app
+	return app, nil
 }

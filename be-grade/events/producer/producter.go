@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
+	"fmt"
 
 	"github.com/IBM/sarama"
 	"github.com/asynccnu/ccnubox-be/be-grade/domain"
@@ -27,17 +27,16 @@ type saramaProducer struct {
 }
 
 // NewSaramaProducer 创建一个新的 SaramaProducer 实例
-func NewSaramaProducer(kafkaClient sarama.Client, l logger.Logger) Producer {
+func NewSaramaProducer(kafkaClient sarama.Client, l logger.Logger) (Producer, error) {
 	// 使用 Kafka 客户端创建同步生产者
 	producer, err := sarama.NewSyncProducerFromClient(kafkaClient)
 	if err != nil {
-		log.Println("Failed to create sync producer:", err)
-		return nil
+		return nil, fmt.Errorf("create Kafka sync producer: %w", err)
 	}
 
 	// 令牌桶：稳态 50 次/秒、突发 100 次。详情派发协程独立限制等待令牌的时间。
 	// logger 用于输出进入/退出冷却的关键字日志（KAFKA_SEND_FAILED），不能传 nil。
-	return &saramaProducer{producer: producer, sendGuard: saramax.NewSendGuard(50, 100, l)}
+	return &saramaProducer{producer: producer, sendGuard: saramax.NewSendGuard(50, 100, l)}, nil
 }
 
 // SendMessage 发送一条消息到指定的 Kafka 主题
@@ -81,8 +80,12 @@ func NewInstrumentedProducer(p Producer, producedTotal *prometheus.CounterVec, m
 	}
 }
 
-func NewInstrumentedSaramaProducer(kafkaClient sarama.Client, l logger.Logger, m *metricsx.Metrics) Producer {
-	return NewInstrumentedProducer(NewSaramaProducer(kafkaClient, l), m.MQMetrics.ProducedTotal, m.MQMetrics.FailedTotal)
+func NewInstrumentedSaramaProducer(kafkaClient sarama.Client, l logger.Logger, m *metricsx.Metrics) (Producer, error) {
+	p, err := NewSaramaProducer(kafkaClient, l)
+	if err != nil {
+		return nil, err
+	}
+	return NewInstrumentedProducer(p, m.MQMetrics.ProducedTotal, m.MQMetrics.FailedTotal), nil
 }
 
 func (p *instrumentedProducer) SendMessage(ctx context.Context, topic string, msgData domain.NeedDetailGrade) error {

@@ -16,7 +16,7 @@ import (
 	"github.com/google/wire"
 )
 
-func InitApp() *App {
+func InitApp() (*App, error) {
 	wire.Build(
 		conf.InitInfraConfig,
 		conf.InitServerConf,
@@ -59,5 +59,5 @@ func InitApp() *App {
 		ioc.InitGRPCxKratosServer,
 		NewApp,
 	)
-	return &App{}
+	return nil, nil
 }

@@ -5,10 +5,12 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/asynccnu/ccnubox-be/be-grade/domain"
@@ -17,18 +19,23 @@ import (
 	"github.com/asynccnu/ccnubox-be/common/bizpkg/proxy"
 	"github.com/asynccnu/ccnubox-be/common/pkg/logger/zapx"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type rankTestDAO struct {
 	dao.RankDAO
 	stores atomic.Int32
 	stored chan struct{}
+	store  func(context.Context) error
 }
 
-func (d *rankTestDAO) StoreRank(context.Context, *model.Rank) error {
+func (d *rankTestDAO) StoreRank(ctx context.Context, _ *model.Rank) error {
 	d.stores.Add(1)
 	if d.stored != nil {
 		d.stored <- struct{}{}
+	}
+	if d.store != nil {
+		return d.store(ctx)
 	}
 	return nil
 }
@@ -288,5 +295,146 @@ func TestLoadRankAsyncRequestSurvivesCallerCancellationWithDeadline(t *testing.T
 	case <-d.stored:
 	case <-time.After(time.Second):
 		t.Fatal("background rank result not stored")
+	}
+}
+
+func TestRankStoreTimeoutReleasesFlight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, p, d, release := newRankFixture()
+		release()
+		core, logs := observer.New(zap.ErrorLevel)
+		s.l = zapx.NewZapLogger(zap.New(core))
+		d.store = func(ctx context.Context) error {
+			if d.stores.Load() == 1 {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}
+
+		term := &dao.Period{XnmBegin: 2024, XnmEnd: 2025, XqmBegin: 1, XqmEnd: 2}
+		start := time.Now()
+		data, err := s.UpdateRank(context.Background(), "student", term)
+		if err != nil || data == nil || data.Rank != "2" || time.Since(start) != 30*time.Second {
+			t.Fatalf("rank=%+v err=%v elapsed=%v", data, err, time.Since(start))
+		}
+		entries := logs.FilterMessage("service: store rank to db failed").All()
+		if len(entries) != 1 || entries[0].ContextMap()["error"] != context.DeadlineExceeded.Error() {
+			t.Fatalf("store timeout logs=%v", entries)
+		}
+
+		data, err = s.UpdateRank(context.Background(), "student", term)
+		if err != nil || data == nil || data.Rank != "2" || p.calls.Load() != 2 || d.stores.Load() != 2 {
+			t.Fatalf("retry rank=%+v err=%v calls=%d stores=%d", data, err, p.calls.Load(), d.stores.Load())
+		}
+	})
+}
+
+func TestRankRefreshRecoversPanic(t *testing.T) {
+	for _, name := range []string{"logger", "nil-logger"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, p, d, release := newRankFixture()
+				core, logs := observer.New(zap.ErrorLevel)
+				if name == "logger" {
+					s.l = zapx.NewZapLogger(zap.New(core))
+				} else {
+					s.l = nil
+				}
+				d.store = func(context.Context) error {
+					if d.stores.Load() == 1 {
+						panic("store panic")
+					}
+					return nil
+				}
+
+				term := &dao.Period{XnmBegin: 2024, XnmEnd: 2025, XqmBegin: 1, XqmEnd: 2}
+				errs := make(chan error, 2)
+				for range 2 {
+					go func() {
+						_, err := s.UpdateRank(context.Background(), "student", term)
+						errs <- err
+					}()
+				}
+				// 两个调用都在等待同一次刷新后，才放行 HTTP 请求触发存库 panic。
+				synctest.Wait()
+				release()
+				for range 2 {
+					if err := <-errs; err == nil || err.Error() != "service: rank refresh panic" {
+						t.Fatalf("refresh error=%v", err)
+					}
+				}
+				if s.l != nil {
+					entries := logs.FilterMessage("service: rank refresh panic").All()
+					if len(entries) != 1 || entries[0].ContextMap()["panic"] != "store panic" {
+						t.Fatalf("panic logs=%v", entries)
+					}
+					stack, _ := entries[0].ContextMap()["stack"].(string)
+					if !strings.Contains(stack, "StoreRank") {
+						t.Fatalf("missing panic stack: %s", stack)
+					}
+				}
+
+				data, err := s.UpdateRank(context.Background(), "student", term)
+				if err != nil || data == nil || data.Rank != "2" || p.calls.Load() != 2 || d.stores.Load() != 2 {
+					t.Fatalf("retry rank=%+v err=%v calls=%d stores=%d", data, err, p.calls.Load(), d.stores.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestLoadRankNilLoggerOnFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _, d, release := newRankFixture()
+		release()
+		s.l = nil
+		d.store = func(context.Context) error { return context.Canceled }
+		data, err := s.UpdateRank(context.Background(), "student", &dao.Period{})
+		if err != nil || data == nil || data.Rank != "2" {
+			t.Fatalf("rank=%+v err=%v", data, err)
+		}
+
+		d.store = func(context.Context) error { panic("store panic") }
+		s.LoadRank(context.Background(), &domain.LoadRankReq{StudentId: "student"})
+		synctest.Wait()
+		if d.stores.Load() != 2 {
+			t.Fatalf("stores=%d", d.stores.Load())
+		}
+	})
+}
+
+type rankOptionProxy struct {
+	proxy.Client
+	transport http.RoundTripper
+}
+
+func (p *rankOptionProxy) NewProxyClient(opts ...proxy.Option) *proxy.HttpClient {
+	p.transport = proxy.NewHttpProxyClient(opts...).Transport
+	return p.Client.NewProxyClient(opts...)
+}
+
+func TestRankSendTLSHandshakeTimeout(t *testing.T) {
+	_, p, _, release := newRankFixture()
+	release()
+	pc := &rankOptionProxy{Client: p}
+	if _, err := send(context.Background(), "fixture-cookie", "202403", "202512", pc); err != nil {
+		t.Fatal(err)
+	}
+	// 只读故障转移 Transport 的直连配置，避免切换全局代理模式影响其他测试。
+	tr, ok := pc.transport.(*proxy.FailoverTransport)
+	if !ok {
+		t.Fatalf("unexpected rank transport %T", pc.transport)
+	}
+	directField := reflect.ValueOf(tr).Elem().FieldByName("direct")
+	if !directField.IsValid() || directField.Kind() != reflect.Pointer || directField.IsNil() {
+		t.Fatalf("unexpected FailoverTransport.direct field: %v", directField)
+	}
+	timeoutField := directField.Elem().FieldByName("TLSHandshakeTimeout")
+	if !timeoutField.IsValid() || timeoutField.Kind() != reflect.Int64 {
+		t.Fatalf("unexpected TLSHandshakeTimeout field: %v", timeoutField)
+	}
+	if got := time.Duration(timeoutField.Int()); got != 10*time.Second {
+		t.Fatalf("TLSHandshakeTimeout=%v want=10s", got)
 	}
 }

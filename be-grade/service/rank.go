@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"time"
 
@@ -93,7 +94,7 @@ func (s *rankService) LoadRank(ctx context.Context, req *domain.LoadRankReq) {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rankRefreshTimeout)
 		defer cancel()
 		_, err := s.UpdateRank(ctx, studentID, t)
-		if err != nil {
+		if err != nil && s.l != nil {
 			s.l.Warn("service: async load rank failed", logger.String("sid", studentID), logger.Error(err))
 		}
 	}()
@@ -107,11 +108,21 @@ func (s *rankService) UpdateRank(ctx context.Context, studentId string, t *dao.P
 		return nil, errorx.New("service: missing rank period")
 	}
 	period := *t
-	// A rank is specific to a student and all four period components.
+	// 仅合并学号和起止学年、学期均相同的请求。
 	key := fmt.Sprintf("%q:%d:%d:%d:%d", studentId, period.XnmBegin, period.XnmEnd, period.XqmBegin, period.XqmEnd)
-	results := s.sf.DoChan(key, func() (interface{}, error) {
-		// The shared operation can complete for other waiters even if the
-		// initiating request is canceled; it still has a fixed total deadline.
+	results := s.sf.DoChan(key, func() (result any, err error) {
+		// DoChan 在独立协程中执行，调用方的恢复中间件无法捕获这里的 panic。
+		defer func() {
+			if r := recover(); r != nil {
+				err = errorx.New("service: rank refresh panic")
+				if s.l != nil {
+					s.l.Error("service: rank refresh panic", logger.String("sid", studentId),
+						logger.Any("panic", r), logger.String("stack", string(debug.Stack())))
+				}
+			}
+		}()
+
+		// 共享刷新有独立的总超时，发起方取消不影响其他等待者。
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rankRefreshTimeout)
 		defer cancel()
 		return s.updateRank(ctx, studentId, &period)
@@ -127,7 +138,7 @@ func (s *rankService) UpdateRank(ctx context.Context, studentId string, t *dao.P
 		if !ok || data == nil {
 			return nil, errorx.New("service: invalid rank refresh result")
 		}
-		// Return an independent response to each waiter.
+		// 每个等待者拿到独立的响应。
 		response := *data
 		response.Include = slices.Clone(data.Include)
 		return &response, nil
@@ -135,7 +146,6 @@ func (s *rankService) UpdateRank(ctx context.Context, studentId string, t *dao.P
 }
 
 func (s *rankService) updateRank(ctx context.Context, studentId string, t *dao.Period) (*domain.GetRankByTermResp, error) {
-	l := s.l.WithContext(ctx)
 	cookieResp, err := s.userClient.GetCookie(ctx, &userv1.GetCookieRequest{StudentId: studentId, Type: string(tool.XKUndergraduate)})
 	if err != nil {
 		return nil, errorx.Errorf("service: rpc get cookie failed, sid: %s, err: %w", studentId, err)
@@ -154,9 +164,9 @@ func (s *rankService) updateRank(ctx context.Context, studentId string, t *dao.P
 	}
 
 	err = s.rankDAO.StoreRank(ctx, modelData)
-	if err != nil {
+	if err != nil && s.l != nil {
 		// 这里不返回 error 以保证数据即使存库失败也可能返回给前端展示
-		l.Error("service: store rank to db failed", logger.String("sid", studentId), logger.Error(err))
+		s.l.WithContext(ctx).Error("service: store rank to db failed", logger.String("sid", studentId), logger.Error(err))
 	}
 
 	return data, nil

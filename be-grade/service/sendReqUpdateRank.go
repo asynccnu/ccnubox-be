@@ -56,7 +56,7 @@ func generateTimestamp() string {
 	return strconv.FormatInt(time.Now().UnixNano()/1e6, 10)
 }
 
-// SendReqUpdateRank preserves the existing helper API with a bounded request.
+// SendReqUpdateRank 保留原有导出签名，并给请求加上总超时上限。
 func SendReqUpdateRank(cookie, xmnBegin, xmnEnd string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), rankRefreshTimeout)
 	defer cancel()
@@ -71,7 +71,7 @@ func sendReqUpdateRank(ctx context.Context, cookie, xmnBegin, xmnEnd string, pc 
 	return data, nil
 }
 
-// Send preserves the existing helper API with a bounded request.
+// Send 保留原有导出签名，并给请求加上总超时上限。
 func Send(cookie, ksxq, jsxq string, pc proxy.Client) (*domain.GetRankByTermResp, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), rankRefreshTimeout)
 	defer cancel()
@@ -114,7 +114,7 @@ func send(ctx context.Context, cookie, ksxq, jsxq string, pc proxy.Client) (*dom
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 Edg/141.0.0.0")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 
-	resp, err := pc.NewProxyClient(proxy.WithProxyTransport()).Do(req)
+	resp, err := pc.NewProxyClient(proxy.WithProxyTransport(proxy.WithTLSHandshakeTimeout(10 * time.Second))).Do(req)
 	if err != nil {
 		return nil, errorx.Errorf("crawler: http post failed, err: %w", err)
 	}

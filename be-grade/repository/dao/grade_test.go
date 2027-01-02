@@ -2,6 +2,7 @@ package dao
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -1120,4 +1121,90 @@ func TestUnscoredObservationsAreReadOnlyAndStudentBound(t *testing.T) {
 	}
 	countRows(t, db, &model.Grade{}, 2)
 	countRows(t, db, &model.GradeNotificationOutbox{}, 1)
+}
+
+type rankTestPool struct {
+	gorm.ConnPool
+	begins int
+}
+
+func (p *rankTestPool) BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error) {
+	p.begins++
+	return nil, errors.New("unexpected rank transaction")
+}
+
+func newRankTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db := newGradeTestDB(t)
+	if err := db.AutoMigrate(&model.Rank{}); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func TestStoreRankSkipsDefaultTransaction(t *testing.T) {
+	db := newRankTestDB(t)
+	pool := &rankTestPool{ConnPool: db.Statement.ConnPool}
+	db.Statement.ConnPool = pool
+	d := NewRankDAO(db)
+	for _, value := range []string{"2", "1"} {
+		rank := &model.Rank{StudentId: "student", XnmBegin: 2024, XqmBegin: 1, XnmEnd: 2025, XqmEnd: 2, Rank: value, ViewAt: time.Now()}
+		if err := d.StoreRank(context.Background(), rank); err != nil {
+			t.Fatal(err)
+		}
+		countRows(t, db, &model.Rank{}, 1)
+		var stored model.Rank
+		if err := db.First(&stored).Error; err != nil || stored.Rank != value || pool.begins != 0 {
+			t.Fatalf("rank=%q want=%q begins=%d err=%v", stored.Rank, value, pool.begins, err)
+		}
+	}
+	// 对照普通写入，确认拦截生效且 StoreRank 未关闭全局默认事务。
+	if err := db.Create(&model.Rank{}).Error; err == nil || pool.begins != 1 {
+		t.Fatalf("default create begins=%d err=%v", pool.begins, err)
+	}
+}
+
+func TestStoreRankCanceledContextSkipsWrite(t *testing.T) {
+	db := newRankTestDB(t)
+	d := NewRankDAO(db)
+	rank := &model.Rank{StudentId: "student"}
+	duringQuery, cancelQuery := context.WithCancel(context.Background())
+	defer cancelQuery()
+	queries := 0
+	if err := db.Callback().Query().Before("gorm:query").Register("test:cancel-rank-query", func(tx *gorm.DB) {
+		queries++
+		if tx.Statement.Context != duringQuery {
+			t.Fatal("unexpected rank query context")
+		}
+		cancelQuery()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Callback().Query().After("gorm:query").Register("test:check-rank-query", func(tx *gorm.DB) {
+		if !errors.Is(tx.Error, context.Canceled) {
+			t.Fatalf("rank query error=%v", tx.Error)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rejectWrite := func(*gorm.DB) { t.Fatal("rank write attempted after cancellation") }
+	if err := db.Callback().Create().Before("gorm:create").Register("test:reject-rank-create", rejectWrite); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Callback().Update().Before("gorm:update").Register("test:reject-rank-update", rejectWrite); err != nil {
+		t.Fatal(err)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, stop := context.WithTimeout(context.Background(), 0)
+	defer stop()
+	for _, ctx := range []context.Context{canceled, expired, duringQuery} {
+		if err := d.StoreRank(ctx, rank); err == nil || !errors.Is(err, ctx.Err()) {
+			t.Fatalf("store error=%v want=%v", err, ctx.Err())
+		}
+	}
+	if queries != 1 {
+		t.Fatalf("rank queries=%d want=1", queries)
+	}
 }

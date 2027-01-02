@@ -3,14 +3,13 @@ package service
 import (
 	"context"
 	"errors"
+	"runtime/debug"
 	"sync"
 	"time"
 
 	"github.com/asynccnu/ccnubox-be/be-grade/conf"
 	"github.com/asynccnu/ccnubox-be/be-grade/crawler"
 	"github.com/asynccnu/ccnubox-be/be-grade/domain"
-	"github.com/asynccnu/ccnubox-be/be-grade/events/producer"
-	"github.com/asynccnu/ccnubox-be/be-grade/events/topic"
 	"github.com/asynccnu/ccnubox-be/be-grade/repository/dao"
 	"github.com/asynccnu/ccnubox-be/be-grade/repository/model"
 	classlistv1 "github.com/asynccnu/ccnubox-be/common/api/gen/proto/classlist/v1"
@@ -48,19 +47,19 @@ type gradeService struct {
 	snapshotVerified bool
 	l                logger.Logger
 	sf               singleflight.Group
-	producer         producer.Producer
+	details          *DetailDispatcher
 	refreshMu        sync.Mutex
 	nextRefresh      map[string]time.Time
 	refreshInterval  time.Duration
 }
 
-func NewGradeService(gradeDAO dao.GradeDAO, l logger.Logger, userClient userv1.UserServiceClient, classlistClient classlistv1.ClasserClient, proxyClient proxy.Client, producer producer.Producer, cfg *conf.ServerConf) GradeService {
+func NewGradeService(gradeDAO dao.GradeDAO, l logger.Logger, userClient userv1.UserServiceClient, classlistClient classlistv1.ClasserClient, proxyClient proxy.Client, details *DetailDispatcher, cfg *conf.ServerConf) GradeService {
 	g := &gradeService{
 		gradeDAO:        gradeDAO,
 		l:               l,
 		userClient:      userClient,
 		proxyClient:     proxyClient,
-		producer:        producer,
+		details:         details,
 		classlistClient: classlistClient,
 		nextRefresh:     make(map[string]time.Time),
 		refreshInterval: defaultGradeRefreshInterval,
@@ -241,9 +240,18 @@ func (s *gradeService) fetchGradesWithSingleFlight(ctx context.Context, studentI
 	if err := ctx.Err(); err != nil {
 		return FetchGrades{}, err
 	}
-	results := s.sf.DoChan(studentId, func() (interface{}, error) {
-		// Shared work is bounded independently of the first caller's deadline;
-		// any waiter can leave without canceling the other waiters' refresh.
+	results := s.sf.DoChan(studentId, func() (result any, err error) {
+		// DoChan 在独立协程执行，RPC 层的恢复中间件无法捕获这里的 panic。
+		defer func() {
+			if r := recover(); r != nil {
+				err = errorx.New("service: grade refresh panic")
+				if s.l != nil {
+					s.l.WithContext(ctx).Error("共享成绩刷新 panic", logger.String("sid", studentId),
+						logger.Any("panic", r), logger.String("stack", string(debug.Stack())))
+				}
+			}
+		}()
+		// 共享刷新有独立超时，任一调用方取消都不影响其余等待者。
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 
@@ -305,17 +313,11 @@ func (s *gradeService) fetchGradesWithSingleFlight(ctx context.Context, studentI
 			}
 		}
 
-		if len(needDetailgrades) > 0 {
-			err = s.producer.SendMessage(ctx, topic.GradeDetailEvent, domain.NeedDetailGrade{
+		if s.details != nil && len(needDetailgrades) > 0 {
+			s.details.enqueue(domain.NeedDetailGrade{
 				StudentID: studentId,
 				Grades:    needDetailgrades,
 			})
-			if err != nil {
-				// 基础成绩已提交，不能让详情发布失败隐藏本轮成绩变更。
-				// 详情事件仍依赖后续刷新补发，不属于成绩通知 Outbox。
-				s.l.WithContext(ctx).Error(saramax.LogKeySendFailed+" service: send detail event failed",
-					logger.String("sid", studentId), logger.Error(err))
-			}
 		}
 
 		s.markGradeRefresh(studentId, time.Now())

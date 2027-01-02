@@ -22,6 +22,7 @@ func InitApp() App {
 		producer.NewInstrumentedSaramaProducer,
 		grpc.NewGradeGrpcService,
 		service.NewGradeService,
+		service.NewDetailDispatcher,
 		service.NewNotificationPublisher,
 		dao.NewNotificationDAO,
 		ioc.InitFeedClient,

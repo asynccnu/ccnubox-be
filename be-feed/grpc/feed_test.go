@@ -164,3 +164,62 @@ func TestSetOfficialWhiteListReturnsResolvedRecipientCount(t *testing.T) {
 		t.Fatalf("response=%+v received=%+v error=%v", resp, svc.received, err)
 	}
 }
+
+type legacyRetryTriggerService struct {
+	service.FeedEventService
+	started  chan string
+	release  chan struct{}
+	finished chan struct{}
+}
+
+func (s *legacyRetryTriggerService) GetFeedEvents(_ context.Context, studentID string) ([]domain.FeedEventVO, []domain.FeedEvent, error) {
+	return nil, []domain.FeedEvent{{ID: 42, StudentId: studentID}}, nil
+}
+
+func (s *legacyRetryTriggerService) RetryFeedFailEvents(_ context.Context, studentID string, events []domain.FeedEvent, _ service.PushService) []service.ErrWithData {
+	defer close(s.finished)
+	if len(events) == 1 && events[0].StudentId == studentID && events[0].ID == 42 {
+		s.started <- studentID
+	}
+	<-s.release
+	return nil
+}
+
+func TestGetFeedEventsDispatchesHistoricalRetryWithoutBlockingResponse(t *testing.T) {
+	svc := &legacyRetryTriggerService{started: make(chan string, 1), release: make(chan struct{}), finished: make(chan struct{})}
+	defer func() {
+		select {
+		case <-svc.release:
+		default:
+			close(svc.release)
+		}
+	}()
+	server := &FeedServiceServer{feedEventService: svc, l: zapx.NewZapLogger(zap.NewNop())}
+	returned := make(chan error, 1)
+	go func() {
+		_, err := server.GetFeedEvents(context.Background(), &feedv1.GetFeedEventsReq{StudentId: "20260001"})
+		returned <- err
+	}()
+	select {
+	case err := <-returned:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("historical retry blocked inbox response")
+	}
+	select {
+	case sid := <-svc.started:
+		if sid != "20260001" {
+			t.Fatal("wrong retry student")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("historical retry not delegated")
+	}
+	close(svc.release)
+	select {
+	case <-svc.finished:
+	case <-time.After(time.Second):
+		t.Fatal("retry goroutine did not finish")
+	}
+}

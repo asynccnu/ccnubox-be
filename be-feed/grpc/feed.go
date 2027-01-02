@@ -61,10 +61,10 @@ func (g *FeedServiceServer) GetFeedEvents(ctx context.Context, req *feedv1.GetFe
 	if len(fail) > 0 {
 		// 获取消息
 		go func() {
-			errs := g.pushService.PushMSGS(context.Background(), fail)
+			errs := g.feedEventService.RetryFeedFailEvents(context.Background(), req.GetStudentId(), fail, g.pushService)
 			if len(errs) > 0 {
 				g.l.Info(
-					fmt.Sprintf("原失败消息数量:%d,推送发生错误数量:%d,首条错误消息%s", len(fail), len(errs), errs[0].Err.Error()),
+					fmt.Sprintf("历史重推候选数量:%d,处理错误数量:%d,首条错误消息%s", len(fail), len(errs), errs[0].Err.Error()),
 					logger.Error(errs[0].Err),
 				)
 			}

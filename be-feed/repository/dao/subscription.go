@@ -28,7 +28,7 @@ func withFeedSubscription(query *gorm.DB, table string) *gorm.DB {
 		Where("(CASE WHEN subscription.id IS NULL THEN ? ELSE subscription.push_config END & ("+feedTypeMaskSQL(table+".type")+")) <> 0", domain.MissingPushConfig)
 }
 
-// 旧失败消息仍由读取后软删除的路径消费，只删除当前允许返回的类型，保留关闭类型。
+// 旧失败消息认领时只允许当前订阅的类型；原批量删除也沿用此过滤。
 func withFailFeedSubscription(query *gorm.DB, studentID string) *gorm.DB {
 	config := query.Session(&gorm.Session{NewDB: true}).Unscoped().Model(&model.FeedUserConfig{}).
 		Select("CASE WHEN deleted_at IS NULL THEN push_config ELSE 0 END").Where("student_id = ?", studentID)

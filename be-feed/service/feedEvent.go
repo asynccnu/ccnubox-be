@@ -4,14 +4,18 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/asynccnu/ccnubox-be/be-feed/domain"
 	"github.com/asynccnu/ccnubox-be/be-feed/events/producer"
 	"github.com/asynccnu/ccnubox-be/be-feed/events/topic"
+	"github.com/asynccnu/ccnubox-be/be-feed/pkg/jpush"
 	"github.com/asynccnu/ccnubox-be/be-feed/repository/cache"
 	"github.com/asynccnu/ccnubox-be/be-feed/repository/dao"
+	"github.com/asynccnu/ccnubox-be/be-feed/repository/model"
 	feedv1 "github.com/asynccnu/ccnubox-be/common/api/gen/proto/feed/v1"
 	"github.com/asynccnu/ccnubox-be/common/pkg/errorx"
 	"github.com/asynccnu/ccnubox-be/common/pkg/logger"
@@ -21,6 +25,7 @@ import (
 // FeedEventService
 type FeedEventService interface {
 	GetFeedEvents(ctx context.Context, studentId string) (feedEvents []domain.FeedEventVO, fail []domain.FeedEvent, err error)
+	RetryFeedFailEvents(ctx context.Context, studentID string, events []domain.FeedEvent, push PushService) []ErrWithData
 	ReadFeedEvent(ctx context.Context, studentID string, id int64) error
 	ClearFeedEvent(ctx context.Context, studentId string, feedId int64, status string) error
 	InsertEventList(ctx context.Context, feedEvents []domain.FeedEvent) error
@@ -74,29 +79,97 @@ func (s *feedEventService) GetFeedEvents(ctx context.Context, studentId string) 
 	// 转换 Model 为 VO
 	feedEvents = convFeedEventFromModelToDomainVO(events)
 
-	// 历史失败消息仍会触发 RPC 层重推，DAO 查询与消费软删除同样按当前订阅过滤。
+	// 历史失败消息仍由读取触发异步重推；这里只读取，不消费。
 	// 此处错误非致命，记录日志并跳过。
-	failEvents, err := s.feedFailEventDAO.GetFeedFailEventsByStudentId(ctx, studentId)
+	failEvents, err := s.feedFailEventDAO.ListDueFeedFailEvents(ctx, studentId, legacyPushRetryLeaseSeconds, legacyPushRetryBatchSize)
 	if err != nil {
 		l.Warn("service: get feed fail events ignored", logger.String("studentId", studentId), logger.Error(err))
 		return feedEvents, []domain.FeedEvent{}, nil
 	}
 
-	if len(failEvents) > 0 {
-		// 按本次读取的 ID 消费，避免并发开启订阅或新增记录后误删未读取的消息。
-		ids := make([]int64, len(failEvents))
-		for i := range failEvents {
-			ids[i] = failEvents[i].ID
-		}
-		err = s.feedFailEventDAO.DelFeedFailEventsByStudentId(ctx, studentId, ids)
-		if err != nil {
-			l.Warn("service: delete feed fail events ignored", logger.String("studentId", studentId), logger.Error(err))
-			return feedEvents, []domain.FeedEvent{}, nil
-		}
-		fail = convFeedFailEventFromModelToDomain(failEvents)
-	}
+	fail = convFeedFailEventFromModelToDomain(failEvents)
 
 	return feedEvents, fail, nil
+}
+
+const (
+	// Lease must exceed the entire bounded batch and the final state-write
+	// window. JPush honors request cancellation (HTTP timeout 15 seconds).
+	legacyPushRetryLeaseSeconds = int64(120)
+	legacyPushRetryBatchTimeout = 45 * time.Second
+	legacyPushRetryConcurrency  = 10
+	legacyPushRetryBatchSize    = 100
+)
+
+// RetryFeedFailEvents only handles historical feed_fail_events. New messages
+// already use the durable feed_push_deliveries worker. A failed or abandoned
+// attempt leaves the row available to a later request after its lease expires.
+// Provider-side duplicates still remain possible after an ambiguous response
+// or crash after send/ack: this historical table has no persisted JPush CID.
+func (s *feedEventService) RetryFeedFailEvents(ctx context.Context, studentID string, events []domain.FeedEvent, push PushService) []ErrWithData {
+	ctx, cancel := context.WithTimeout(ctx, legacyPushRetryBatchTimeout)
+	defer cancel()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var failures []ErrWithData
+	sem := make(chan struct{}, legacyPushRetryConcurrency)
+
+launch:
+	for _, event := range events {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break launch
+		}
+		wg.Add(1)
+		go func(event domain.FeedEvent) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			err := s.retryFeedFailEvent(ctx, studentID, &event, push)
+			if err != nil {
+				mu.Lock()
+				failures = append(failures, ErrWithData{FeedEvent: &event, Err: err})
+				mu.Unlock()
+			}
+		}(event)
+	}
+	wg.Wait()
+	return failures
+}
+
+func (s *feedEventService) retryFeedFailEvent(ctx context.Context, studentID string, event *domain.FeedEvent, push PushService) error {
+	if event.StudentId != studentID || event.ID <= 0 {
+		return errors.New("legacy push retry recipient or id mismatch")
+	}
+	claimedAt, claimed, err := s.feedFailEventDAO.ClaimFeedFailEvent(ctx, studentID, event.ID, legacyPushRetryLeaseSeconds)
+	if err != nil || !claimed {
+		return err
+	}
+	// Preparation can return nil for a disabled subscription or missing
+	// device token. Neither is a successful provider send: retain the row
+	// for a later eligible request instead of silently consuming it.
+	// Use the existing durable worker's expiry decision for old reminder rows
+	// too. An expired reminder must not wait forever for a device token.
+	if !libraryPushExpired(&model.FeedEvent{Type: event.Type, ExtendFields: event.ExtendFields}, time.Now()) {
+		prepared, _, err := push.PreparePushForDelivery(ctx, event)
+		if err != nil || prepared == nil {
+			return err
+		}
+		err = push.PushPreparedMSGWithCID(ctx, event, prepared, "")
+		if err != nil && !errors.Is(err, jpush.ErrPushExpired) {
+			// Do not delete or immediately release the record. A later request
+			// can retry after the lease/backoff window, including after a crash.
+			return err
+		}
+	}
+	// Even after request timeout the final state write gets a short bounded
+	// chance; a failed write still leaves the record for recovery.
+	stateCtx, cancel := pushDeliveryStateContext(ctx)
+	defer cancel()
+	return s.feedFailEventDAO.CompleteFeedFailEvent(stateCtx, studentID, event.ID, claimedAt)
 }
 
 func (s *feedEventService) ReadFeedEvent(ctx context.Context, studentID string, id int64) error {
